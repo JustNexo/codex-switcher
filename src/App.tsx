@@ -751,6 +751,9 @@ function App() {
       }
 
       const switchResult = await switchAccount(accountId);
+      const ideRestarted = switchResult?.ide_extensions_restarted ?? 0;
+      const ideLabel =
+        ideRestarted > 1 ? `${ideRestarted} IDE Codex extensions` : "IDE Codex extension";
       if (switchResult?.desktop_reopen_error) {
         if (preparedRecoveryCount > 0) {
           await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
@@ -760,7 +763,11 @@ function App() {
           true
         );
       } else if (switchResult?.desktop_restarted) {
-        showWarmupToast("Account switched. Codex desktop restarted.");
+        showWarmupToast(
+          ideRestarted > 0
+            ? `Account switched. Codex desktop and ${ideLabel} restarted.`
+            : "Account switched. Codex desktop restarted."
+        );
         if (preparedRecoveryCount > 0) {
           setRecoveryState({
             status: "running",
@@ -785,8 +792,13 @@ function App() {
             });
           }
         }
-      } else if (preparedRecoveryCount > 0) {
-        await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+      } else {
+        if (preparedRecoveryCount > 0) {
+          await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+        }
+        if (ideRestarted > 0) {
+          showWarmupToast(`Account switched. ${ideLabel} restarted.`);
+        }
       }
     } catch (err) {
       if (preparedRecoveryCount > 0) {

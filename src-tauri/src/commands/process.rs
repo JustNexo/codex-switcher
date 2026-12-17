@@ -1295,9 +1295,318 @@ fn normalize_windows_path(value: &str) -> String {
 
 #[cfg(any(unix, windows, test))]
 fn is_ide_plugin_process(command: &str) -> bool {
-    command.contains(".antigravity")
-        || command.contains("openai.chatgpt")
-        || command.contains(".vscode")
+    let lower = command.to_ascii_lowercase();
+    lower.contains(".antigravity")
+        || lower.contains("openai.chatgpt")
+        || lower.contains(".vscode")
+        || lower.contains(".cursor")
+        || lower.contains(".windsurf")
+}
+
+#[cfg(any(unix, windows, test))]
+fn is_codex_app_server_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("codex-switcher") {
+        return false;
+    }
+
+    let tokens: Vec<&str> = command
+        .split_whitespace()
+        .map(|token| token.trim_matches('"').trim_matches('\''))
+        .collect();
+
+    let Some(app_server_idx) = tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case("app-server"))
+    else {
+        return false;
+    };
+
+    if app_server_idx == 0 {
+        return false;
+    }
+
+    tokens[..app_server_idx].iter().any(|token| {
+        let lower_token = token.to_ascii_lowercase();
+        lower_token == "codex"
+            || lower_token == "codex.exe"
+            || lower_token.ends_with("/codex")
+            || lower_token.ends_with("\\codex.exe")
+            || lower_token.ends_with("/codex.exe")
+    })
+}
+
+#[cfg(any(unix, test))]
+fn is_ide_codex_app_server_command(command: &str) -> bool {
+    is_ide_plugin_process(command) && is_codex_app_server_command(command)
+}
+
+#[cfg(any(unix, test))]
+fn is_ide_extension_host_process(cmdline: &str, environ: Option<&str>) -> bool {
+    let lower_cmd = cmdline.to_ascii_lowercase();
+    if lower_cmd.is_empty()
+        || lower_cmd.contains("codex-switcher")
+        || lower_cmd.contains("--type=renderer")
+        || lower_cmd.contains("--type=gpu-process")
+        || lower_cmd.contains("--type=zygote")
+        || lower_cmd.contains("--type=crashpad-handler")
+    {
+        return false;
+    }
+
+    let is_node_utility =
+        lower_cmd.contains("--type=utility") && lower_cmd.contains("node.mojom.nodeservice");
+    let is_fork_or_exthost = lower_cmd.contains("--type=extensionhost")
+        || lower_cmd.contains("extensionhostprocess")
+        || lower_cmd.contains("bootstrap-fork")
+        || lower_cmd.contains("extension-host");
+
+    if !is_node_utility && !is_fork_or_exthost {
+        return false;
+    }
+
+    if let Some(env_raw) = environ {
+        return env_raw.split(['\0', '\n']).any(|entry| {
+            entry == "VSCODE_ESM_ENTRYPOINT=vs/workbench/api/node/extensionHostProcess"
+                || entry == "VSCODE_CRASH_REPORTER_PROCESS_TYPE=extensionHost"
+                || entry.starts_with("VSCODE_PROCESS_TITLE=extension-host")
+        });
+    }
+
+    // Fallback when `/proc/<pid>/environ` is unavailable (e.g., macOS): match only
+    // extension-host workers or Electron NodeService workers belonging to known IDEs.
+    if is_fork_or_exthost {
+        return true;
+    }
+
+    is_node_utility
+        && (lower_cmd.contains("visual studio code")
+            || lower_cmd.contains("/code")
+            || lower_cmd.contains("cursor")
+            || lower_cmd.contains("codium")
+            || lower_cmd.contains("windsurf")
+            || lower_cmd.contains("antigravity"))
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IdeCodexInstance {
+    codex_pid: u32,
+    extension_host_pid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_proc_environ(pid: u32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn read_linux_proc_environ(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn find_ide_codex_instances() -> anyhow::Result<Vec<IdeCodexInstance>> {
+    let output = Command::new("ps")
+        .args(["-axo", "pid=,ppid=,command="])
+        .output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let mut rows: Vec<(u32, u32, String)> = Vec::new();
+    let mut command_by_pid: HashMap<u32, String> = HashMap::new();
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            continue;
+        };
+        let Some(ppid_str) = parts.next() else {
+            continue;
+        };
+        let command = parts.collect::<Vec<_>>().join(" ");
+        if command.is_empty() {
+            continue;
+        }
+        let (Ok(pid), Ok(ppid)) = (pid_str.parse::<u32>(), ppid_str.parse::<u32>()) else {
+            continue;
+        };
+        command_by_pid.insert(pid, command.clone());
+        rows.push((pid, ppid, command));
+    }
+
+    let current_pid = std::process::id();
+    let mut instances = Vec::new();
+
+    for (pid, ppid, command) in rows {
+        if pid == current_pid || !is_codex_app_server_command(&command) {
+            continue;
+        }
+
+        let parent_is_ext_host = command_by_pid.get(&ppid).is_some_and(|parent_cmd| {
+            let parent_env = read_linux_proc_environ(ppid);
+            is_ide_extension_host_process(parent_cmd, parent_env.as_deref())
+        });
+
+        // Match either standard IDE-bundled openai.chatgpt codex binaries OR custom
+        // `chatgpt.cliExecutable` binaries spawned directly by a VS Code / Cursor Extension Host.
+        if is_ide_codex_app_server_command(&command) || parent_is_ext_host {
+            instances.push(IdeCodexInstance {
+                codex_pid: pid,
+                extension_host_pid: parent_is_ext_host.then_some(ppid),
+            });
+        }
+    }
+
+    Ok(instances)
+}
+
+/// Returns `true` when at least one VS Code / Cursor / compatible IDE Codex extension
+/// (`openai.chatgpt`) `codex app-server` instance is currently running.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn has_running_ide_codex_extensions() -> bool {
+    #[cfg(unix)]
+    {
+        !find_ide_codex_instances().unwrap_or_default().is_empty()
+    }
+    #[cfg(windows)]
+    {
+        !find_windows_ide_codex_helper_pids()
+            .unwrap_or_default()
+            .is_empty()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Restart running VS Code / Cursor / compatible IDE Codex extensions after `~/.codex/auth.json`
+/// has been updated so they reload the new account without closing editor windows.
+///
+/// On Unix, terminates the verified Extension Host utility process (`SIGTERM`) first so VS Code /
+/// Cursor automatically restarts the Extension Host and re-activates `openai.chatgpt` cleanly
+/// (instead of leaving the Codex panel on a fatal app-server crash screen), then cleans up any
+/// surviving old `codex app-server` child helpers.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn restart_ide_codex_extensions_blocking() -> usize {
+    let auto_restart_enabled = crate::auth::load_app_settings()
+        .map(|settings| settings.auto_restart_desktop_on_switch)
+        .unwrap_or(true);
+    if !auto_restart_enabled {
+        return 0;
+    }
+
+    #[cfg(unix)]
+    {
+        let Ok(instances) = find_ide_codex_instances() else {
+            return 0;
+        };
+        if instances.is_empty() {
+            return 0;
+        }
+
+        let snapshot = read_unix_process_snapshot();
+
+        let mut ext_host_pids: Vec<u32> = instances
+            .iter()
+            .filter_map(|instance| instance.extension_host_pid)
+            .collect();
+        ext_host_pids.sort_unstable();
+        ext_host_pids.dedup();
+
+        let mut codex_pids: Vec<u32> = instances
+            .iter()
+            .map(|instance| instance.codex_pid)
+            .collect();
+        codex_pids.sort_unstable();
+        codex_pids.dedup();
+
+        // 1. Gracefully terminate verified Extension Host worker processes first so the IDE
+        //    automatically respawns a fresh Extension Host (preserving windows/tabs/terminals).
+        if !ext_host_pids.is_empty() {
+            for &pid in &ext_host_pids {
+                let _ = close_process(pid, false);
+            }
+            wait_for_processes_to_exit(&ext_host_pids, Duration::from_millis(2500));
+
+            let stubborn_hosts: Vec<u32> = ext_host_pids
+                .iter()
+                .copied()
+                .filter(|pid| process_exists(*pid))
+                .collect();
+            for &pid in &stubborn_hosts {
+                let _ = close_process(pid, true);
+            }
+            if !stubborn_hosts.is_empty() {
+                wait_for_processes_to_exit(&stubborn_hosts, Duration::from_secs(1));
+            }
+        }
+
+        // 2. Ensure old `codex app-server` helpers (and their descendants) exit cleanly so no
+        //    stale process continues running with previous account tokens.
+        let codex_targets = expand_process_targets(&codex_pids, snapshot.as_ref());
+        let remaining_codex: Vec<u32> = codex_targets
+            .into_iter()
+            .filter(|pid| process_exists(*pid))
+            .collect();
+        if !remaining_codex.is_empty() {
+            for &pid in &remaining_codex {
+                let _ = close_process(pid, false);
+            }
+            wait_for_processes_to_exit(&remaining_codex, Duration::from_millis(1500));
+
+            let stubborn_codex: Vec<u32> = remaining_codex
+                .into_iter()
+                .filter(|pid| process_exists(*pid))
+                .collect();
+            for &pid in &stubborn_codex {
+                let _ = close_process(pid, true);
+            }
+        }
+
+        let restarted_hosts = ext_host_pids
+            .iter()
+            .filter(|pid| !process_exists(**pid))
+            .count();
+        if restarted_hosts > 0 {
+            restarted_hosts
+        } else {
+            codex_pids
+                .iter()
+                .filter(|pid| !process_exists(**pid))
+                .count()
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let Ok(pids) = find_windows_ide_codex_helper_pids() else {
+            return 0;
+        };
+        let mut restarted = 0usize;
+        for pid in pids {
+            if Command::new("taskkill")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/F", "/PID", &pid.to_string()])
+                .status()
+                .map(|status| status.success())
+                .unwrap_or(false)
+            {
+                restarted += 1;
+            }
+        }
+        restarted
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        0
+    }
 }
 
 #[cfg(test)]
@@ -2072,6 +2381,86 @@ fn is_windows_codex_shortcut_name(file_name: &str) -> bool {
         || shortcut_name.starts_with("codex ")
         || shortcut_name.contains("openai codex")
         || (shortcut_name.contains("openai") && shortcut_name.contains("codex"))
+}
+
+#[cfg(all(test, unix))]
+mod ide_extension_restart_tests {
+    use super::{
+        is_codex_app_server_command, is_ide_codex_app_server_command, is_ide_extension_host_process,
+    };
+
+    #[test]
+    fn recognizes_modern_cursor_and_vscode_codex_app_server_commands() {
+        let cursor_cmd = "/home/user/.cursor/extensions/openai.chatgpt-26.1212.42035-linux-x64/bin/linux-x86_64/codex -c features.code_mode_host=true -c features.windows_sandbox_service=true app-server --analytics-default-enabled";
+        let vscode_cmd = "/home/user/.vscode/extensions/openai.chatgpt-26.1123.92249-linux-x64/bin/linux-x86_64/codex -c features.code_mode_host=true -c features.windows_sandbox_service=true app-server --analytics-default-enabled";
+        let insiders_cmd = "/home/user/.vscode-insiders/extensions/openai.chatgpt-26.1212.0/bin/codex app-server";
+        let windsurf_cmd = "/home/user/.windsurf/extensions/openai.chatgpt-26.1212.0/bin/codex app-server --analytics-default-enabled";
+
+        assert!(is_ide_codex_app_server_command(cursor_cmd));
+        assert!(is_ide_codex_app_server_command(vscode_cmd));
+        assert!(is_ide_codex_app_server_command(insiders_cmd));
+        assert!(is_ide_codex_app_server_command(windsurf_cmd));
+    }
+
+    #[test]
+    fn excludes_desktop_cli_and_switcher_from_ide_codex_detection() {
+        assert!(!is_ide_codex_app_server_command(
+            "/usr/lib/chatgpt/resources/codex app-server --analytics-default-enabled"
+        ));
+        assert!(!is_ide_codex_app_server_command("codex"));
+        assert!(!is_ide_codex_app_server_command("/usr/bin/codex resume abc"));
+        assert!(!is_ide_codex_app_server_command(
+            "/home/user/.local/bin/codex-switcher"
+        ));
+        assert!(is_codex_app_server_command(
+            "/usr/local/bin/codex -c foo=bar app-server"
+        ));
+    }
+
+    #[test]
+    fn identifies_only_extension_host_workers_and_never_main_editor_windows() {
+        let vscode_ext_host_cmd =
+            "/usr/share/code/code --type=utility --utility-sub-type=node.mojom.NodeService --lang=en";
+        let cursor_ext_host_cmd =
+            "/usr/share/cursor/cursor --type=utility --utility-sub-type=node.mojom.NodeService --lang=ru";
+        let ext_host_env =
+            "PATH=/usr/bin\0VSCODE_ESM_ENTRYPOINT=vs/workbench/api/node/extensionHostProcess\0VSCODE_CRASH_REPORTER_PROCESS_TYPE=extensionHost\0";
+        let file_watcher_env =
+            "PATH=/usr/bin\0VSCODE_ESM_ENTRYPOINT=vs/platform/files/node/watcher/watcherMain\0";
+
+        assert!(is_ide_extension_host_process(
+            vscode_ext_host_cmd,
+            Some(ext_host_env)
+        ));
+        assert!(is_ide_extension_host_process(
+            cursor_ext_host_cmd,
+            Some(ext_host_env)
+        ));
+
+        // Must never match file watcher or other utility workers with wrong entrypoint.
+        assert!(!is_ide_extension_host_process(
+            vscode_ext_host_cmd,
+            Some(file_watcher_env)
+        ));
+        // Must never match main editor window, renderer, GPU, or shell processes.
+        assert!(!is_ide_extension_host_process(
+            "/usr/share/code/code /home/user/project",
+            Some(ext_host_env)
+        ));
+        assert!(!is_ide_extension_host_process(
+            "/usr/share/cursor/cursor --type=renderer --user-data-dir=/home/user/.config/Cursor",
+            Some(ext_host_env)
+        ));
+        assert!(!is_ide_extension_host_process(
+            "/usr/share/code/code --type=gpu-process",
+            Some(ext_host_env)
+        ));
+        assert!(!is_ide_extension_host_process(
+            "/usr/lib/chatgpt/ChatGPT --type=utility --utility-sub-type=node.mojom.NodeService",
+            Some("PATH=/usr/bin\0")
+        ));
+        assert!(!is_ide_extension_host_process("/bin/bash", None));
+    }
 }
 
 #[cfg(all(test, windows))]

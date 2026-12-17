@@ -205,8 +205,9 @@ mod monitor {
     use crate::auth::{get_codex_home, get_config_dir, load_accounts, load_app_settings};
     use crate::commands::{
         cancel_codex_session_recovery, check_desktop_auto_restart_before_switch,
-        prepare_codex_session_recovery, resume_pending_sessions_with_callback, running_recovery,
-        switch_account_by_id, RecoveryProgress, SessionRecoveryReport,
+        has_running_ide_codex_extensions, prepare_codex_session_recovery,
+        resume_pending_sessions_with_callback, running_recovery, switch_account_by_id,
+        RecoveryProgress, SessionRecoveryReport,
     };
     use crate::types::{AuthData, UsageInfo};
 
@@ -319,13 +320,16 @@ mod monitor {
                     state.mark_seen(path, *offset);
                 }
 
-                // Only auto-switch when ChatGPT/Codex desktop is the active Codex process
-                // (never interrupt an interactive terminal Codex CLI session).
+                // Auto-switch when either Codex/ChatGPT desktop OR a VS Code / Cursor Codex
+                // extension is active (never interrupt an interactive terminal Codex CLI session).
                 match check_desktop_auto_restart_before_switch() {
                     Ok(true) => {}
                     Ok(false) => {
-                        // No desktop app running.
-                        continue;
+                        if !settings.auto_restart_desktop_on_switch
+                            || !has_running_ide_codex_extensions()
+                        {
+                            continue;
+                        }
                     }
                     Err(reason) => {
                         eprintln!("[AutoSwitch] Skipping automatic switch: {reason}");
@@ -522,7 +526,15 @@ mod monitor {
                     if prepared_recovery_count > 0 {
                         let _ = cancel_codex_session_recovery();
                     }
-                    let msg = format!("Auto-switched to {target_name} and restarted Codex.");
+                    let msg = if outcome.desktop_restarted && outcome.ide_extensions_restarted > 0 {
+                        format!(
+                            "Auto-switched to {target_name}. Restarted Codex desktop and IDE extension."
+                        )
+                    } else if outcome.ide_extensions_restarted > 0 {
+                        format!("Auto-switched to {target_name} and restarted IDE Codex extension.")
+                    } else {
+                        format!("Auto-switched to {target_name} and restarted Codex.")
+                    };
                     println!("[AutoSwitch] {msg}");
                     emit_status(app, "switched", msg, Some(target_name));
                 }

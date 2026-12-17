@@ -124,6 +124,7 @@ export interface CodexProcessInfo {
 export interface SwitchAccountResult {
   desktop_restarted: boolean;
   desktop_reopen_error?: string | null;
+  ide_extensions_restarted?: number;
 }
 
 export interface WarmupSummary {

@@ -469,12 +469,14 @@ pub struct ImportAccountsSummary {
     pub skipped_count: usize,
 }
 
-/// Result of switching accounts, including whether Codex/ChatGPT desktop was restarted.
+/// Result of switching accounts, including whether Codex/ChatGPT desktop or IDE extensions restarted.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SwitchAccountResult {
     pub desktop_restarted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub desktop_reopen_error: Option<String>,
+    #[serde(default)]
+    pub ide_extensions_restarted: usize,
 }
 
 /// OAuth login information returned to frontend

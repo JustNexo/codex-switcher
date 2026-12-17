@@ -267,10 +267,10 @@ export function SettingsModal({
                   onChange={(event) => void changeAutoRestartDesktop(event.target.checked)}
                   className="h-4 w-4 rounded accent-zinc-900 disabled:opacity-50 dark:accent-zinc-100"
                 />
-                <span>Restart Codex desktop on switch</span>
+                <span>Restart Codex desktop and IDE extensions on switch</span>
               </label>
               <p className="pl-6.5 text-xs text-zinc-500 dark:text-zinc-400">
-                Closes and reopens the desktop app. Terminal sessions stay open.
+                Restarts Codex desktop and the Codex extension host in VS Code and Cursor. Editor windows and terminals stay open.
               </p>
             </div>
 
