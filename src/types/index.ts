@@ -86,12 +86,20 @@ export interface AccountUsageStats {
   source: string;
   generated_at: string | null;
   stats_as_of: string | null;
+  cached_at?: string | null;
   summary: AccountUsageSummary;
   activity: AccountUsageActivity;
   daily: AccountDailyUsage[];
   top_invocations: AccountTopInvocation[];
   reset_credits: AccountResetCredits | null;
   error: string | null;
+}
+
+export interface RefreshAllStatsResult {
+  stats: AccountUsageStats[];
+  fetched_count: number;
+  failed_count: number;
+  failed_account_ids: string[];
 }
 
 export interface OAuthLoginInfo {
@@ -109,6 +117,13 @@ export interface CodexProcessInfo {
   background_count: number;
   can_switch: boolean;
   pids: number[];
+  desktop_count?: number;
+  can_auto_restart_desktop?: boolean;
+}
+
+export interface SwitchAccountResult {
+  desktop_restarted: boolean;
+  desktop_reopen_error?: string | null;
 }
 
 export interface WarmupSummary {

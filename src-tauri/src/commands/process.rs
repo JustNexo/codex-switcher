@@ -44,10 +44,14 @@ pub struct CodexProcessInfo {
     pub count: usize,
     /// Number of ignored background/stale Codex-related processes
     pub background_count: usize,
-    /// Whether switching is allowed (no active Codex app instances)
+    /// Whether switching is allowed without closing anything (no active Codex app instances)
     pub can_switch: bool,
     /// Process IDs of active Codex app instances
     pub pids: Vec<u32>,
+    /// Number of detected Codex / ChatGPT desktop root processes among active instances
+    pub desktop_count: usize,
+    /// Whether account switching can automatically close and reopen desktop apps
+    pub can_auto_restart_desktop: bool,
 }
 
 /// Summary of a close operation for active Codex processes.
@@ -73,15 +77,36 @@ const CODEX_RUNNING_SWITCH_BLOCKED_PREFIX: &str = "Cannot switch accounts while 
 /// Check for running Codex processes
 #[tauri::command]
 pub async fn check_codex_processes() -> Result<CodexProcessInfo, String> {
-    let (pids, bg_count) = find_codex_processes().map_err(|e| e.to_string())?;
-    let count = pids.len();
+    tokio::task::spawn_blocking(|| {
+        let (pids, bg_count) = find_codex_processes().map_err(|e| e.to_string())?;
+        let count = pids.len();
+        let desktops = desktop_reopen::capture_desktops(&pids).unwrap_or_default();
+        let desktop_count = desktops.len();
+        let auto_restart_enabled = crate::auth::load_app_settings()
+            .map(|settings| settings.auto_restart_desktop_on_switch)
+            .unwrap_or(true);
+        let can_auto_restart_desktop =
+            count > 0 && desktop_count == count && auto_restart_enabled;
 
-    Ok(CodexProcessInfo {
-        count,
-        background_count: bg_count,
-        can_switch: count == 0,
-        pids,
+        Ok(CodexProcessInfo {
+            count,
+            background_count: bg_count,
+            can_switch: count == 0,
+            pids,
+            desktop_count,
+            can_auto_restart_desktop,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn codex_running_block_error(count: usize) -> String {
+    format!(
+        "{CODEX_RUNNING_SWITCH_BLOCKED_PREFIX}{} Codex process{} running",
+        count,
+        if count == 1 { " is" } else { "es are" }
+    )
 }
 
 pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
@@ -91,11 +116,51 @@ pub(crate) fn ensure_codex_not_running() -> Result<(), String> {
         return Ok(());
     }
 
-    Err(format!(
-        "{CODEX_RUNNING_SWITCH_BLOCKED_PREFIX}{} Codex process{} running",
-        pids.len(),
-        if pids.len() == 1 { " is" } else { "es are" }
-    ))
+    Err(codex_running_block_error(pids.len()))
+}
+
+/// Inspect active processes before account switching.
+/// Returns `Ok(true)` when only Codex/ChatGPT desktop instances are running and
+/// auto-restart is enabled, `Ok(false)` when no active Codex processes exist,
+/// or `Err(...)` when switching is blocked (e.g., interactive CLI is running or
+/// auto-restart is disabled).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn check_desktop_auto_restart_before_switch() -> Result<bool, String> {
+    let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
+    if pids.is_empty() {
+        return Ok(false);
+    }
+
+    let auto_restart_enabled = crate::auth::load_app_settings()
+        .map(|settings| settings.auto_restart_desktop_on_switch)
+        .unwrap_or(true);
+    if !auto_restart_enabled {
+        return Err(codex_running_block_error(pids.len()));
+    }
+
+    let desktops = desktop_reopen::capture_desktops(&pids).unwrap_or_default();
+    let desktop_pid_set: HashSet<u32> = desktop_reopen::desktop_pids(&desktops).into_iter().collect();
+    let all_are_desktops =
+        !desktops.is_empty() && pids.iter().all(|pid| desktop_pid_set.contains(pid));
+    if !all_are_desktops {
+        return Err(codex_running_block_error(pids.len()));
+    }
+
+    Ok(true)
+}
+
+/// Close running Codex/ChatGPT desktop apps automatically before switching accounts.
+/// Never closes interactive CLI sessions; returns the standard switch-blocked error if
+/// any non-desktop process is running or if auto-restart is disabled.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn close_desktops_for_switch_blocking() -> Result<Vec<DesktopTarget>, String> {
+    if !check_desktop_auto_restart_before_switch()? {
+        return Ok(Vec::new());
+    }
+
+    let (_, closed_targets) = close_codex_processes_blocking_inner(true, false, false)?;
+    ensure_codex_not_running()?;
+    Ok(closed_targets)
 }
 
 pub(crate) fn is_codex_running_switch_block(error: &str) -> bool {
@@ -123,10 +188,21 @@ fn close_codex_processes_blocking(
     reopen_desktop: bool,
     force_close: bool,
 ) -> Result<KillCodexProcessesResult, String> {
+    let (result, _) = close_codex_processes_blocking_inner(reopen_desktop, force_close, true)?;
+    Ok(result)
+}
+
+fn close_codex_processes_blocking_inner(
+    reopen_desktop: bool,
+    force_close: bool,
+    store_reopen_ticket: bool,
+) -> Result<(KillCodexProcessesResult, Vec<DesktopTarget>), String> {
     let (pids, _) = find_codex_processes().map_err(|e| e.to_string())?;
     // Capture exact desktop identities before termination. Detection failure must
     // never prevent the existing close-only flow.
-    let desktops = if reopen_desktop || (cfg!(target_os = "macos") && !force_close) {
+    let desktops = if reopen_desktop
+        || (cfg!(any(target_os = "macos", target_os = "linux")) && !force_close)
+    {
         desktop_reopen::capture_desktops(&pids).unwrap_or_default()
     } else {
         Vec::new()
@@ -160,6 +236,19 @@ fn close_codex_processes_blocking(
             .collect::<HashSet<_>>()
     };
 
+    #[cfg(target_os = "linux")]
+    let (linux_desktop_roots, linux_desktop_descendants) = if force_close {
+        (Vec::new(), HashSet::new())
+    } else {
+        let desktop_roots = desktop_reopen::desktop_pids(&desktops);
+        let root_set: HashSet<u32> = desktop_roots.iter().copied().collect();
+        let descendants: HashSet<u32> = expand_process_targets(&desktop_roots, snapshot.as_ref())
+            .into_iter()
+            .filter(|pid| !root_set.contains(pid))
+            .collect();
+        (desktop_roots, descendants)
+    };
+
     #[cfg(target_os = "macos")]
     if !force_close && !desktop_processes.is_empty() {
         let _ = request_macos_codex_quit();
@@ -168,6 +257,13 @@ fn close_codex_processes_blocking(
     for pid in targets.iter().copied() {
         #[cfg(target_os = "macos")]
         if !force_close && desktop_processes.contains(&pid) {
+            continue;
+        }
+
+        // On Linux, send SIGTERM to the Electron/Owl desktop root first so it can
+        // shut down renderers, app-server, and databases cleanly instead of crashing.
+        #[cfg(target_os = "linux")]
+        if !force_close && linux_desktop_descendants.contains(&pid) {
             continue;
         }
 
@@ -216,7 +312,18 @@ fn close_codex_processes_blocking(
     }
 
     if !force_close {
-        wait_for_processes_to_exit(&targets, Duration::from_secs(8));
+        #[cfg(target_os = "linux")]
+        {
+            wait_for_linux_desktop_graceful_exit(
+                &targets,
+                &linux_desktop_roots,
+                &linux_desktop_descendants,
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            wait_for_processes_to_exit(&targets, Duration::from_secs(8));
+        }
         killed_pids = targets
             .iter()
             .copied()
@@ -229,13 +336,26 @@ fn close_codex_processes_blocking(
             .collect();
     }
 
-    let reopen_token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
-    Ok(KillCodexProcessesResult {
-        targeted_count,
-        killed_pids,
-        failed_pids,
-        reopen_token,
-    })
+    let (reopen_token, closed_targets) = if reopen_desktop {
+        if store_reopen_ticket {
+            let token = desktop_reopen::remember_closed_desktops(desktops, &killed_pids);
+            (token, Vec::new())
+        } else {
+            let targets = desktop_reopen::closed_targets(desktops, &killed_pids);
+            (None, targets)
+        }
+    } else {
+        (None, Vec::new())
+    };
+    Ok((
+        KillCodexProcessesResult {
+            targeted_count,
+            killed_pids,
+            failed_pids,
+            reopen_token,
+        },
+        closed_targets,
+    ))
 }
 
 #[cfg(unix)]
@@ -272,12 +392,53 @@ fn expand_process_targets(root_pids: &[u32], snapshot: Option<&UnixProcessSnapsh
     targets
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn recovery_process_targets() -> Result<Vec<u32>, String> {
     let (roots, _) = find_codex_processes().map_err(|error| error.to_string())?;
     let snapshot =
         read_unix_process_snapshot().ok_or("Could not inspect Codex processes before recovery")?;
     Ok(expand_process_targets(&roots, Some(&snapshot)))
+}
+
+/// Wait until the relaunched desktop app has spawned its internal renderer/app-server
+/// so deep-link URLs (`codex://threads/<id>`) can be handled reliably.
+pub(crate) fn wait_for_desktop_ready_blocking(timeout: Duration) {
+    #[cfg(target_os = "linux")]
+    {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
+            if let Ok((roots, _)) = find_codex_processes() {
+                if !roots.is_empty() {
+                    if let Some(snapshot) = read_unix_process_snapshot() {
+                        let expanded = expand_process_targets(&roots, Some(&snapshot));
+                        let root_set: HashSet<u32> = roots.iter().copied().collect();
+                        let has_app_server = expanded.iter().copied().any(|pid| {
+                            if root_set.contains(&pid) {
+                                return false;
+                            }
+                            std::fs::read(format!("/proc/{pid}/cmdline"))
+                                .map(|bytes| {
+                                    let text = String::from_utf8_lossy(&bytes);
+                                    text.contains("app-server")
+                                })
+                                .unwrap_or(false)
+                        });
+                        if has_app_server {
+                            // Give Electron a short moment to register the IPC/URL handler.
+                            std::thread::sleep(Duration::from_millis(1500));
+                            return;
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = timeout;
+        std::thread::sleep(Duration::from_millis(1500));
+    }
 }
 
 #[cfg(windows)]
@@ -400,6 +561,58 @@ fn wait_for_processes_to_exit(pids: &[u32], timeout: Duration) {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wait_for_linux_desktop_graceful_exit(
+    targets: &[u32],
+    desktop_roots: &[u32],
+    desktop_descendants: &HashSet<u32>,
+) {
+    if desktop_roots.is_empty() || desktop_descendants.is_empty() {
+        wait_for_processes_to_exit(targets, Duration::from_secs(8));
+        return;
+    }
+
+    let started = Instant::now();
+    let mut roots_exited_at: Option<Instant> = None;
+    while targets.iter().any(|pid| process_exists(*pid)) && started.elapsed() < Duration::from_secs(6)
+    {
+        if roots_exited_at.is_none() && desktop_roots.iter().all(|pid| !process_exists(*pid)) {
+            roots_exited_at = Some(Instant::now());
+        }
+        if let Some(exited_at) = roots_exited_at {
+            if exited_at.elapsed() >= Duration::from_secs(1) {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // If the desktop roots exited, clean up any lingering child helpers (e.g. MCP/exec servers).
+    if desktop_roots.iter().all(|pid| !process_exists(*pid)) {
+        let remaining_descendants: Vec<u32> = desktop_descendants
+            .iter()
+            .copied()
+            .filter(|pid| process_exists(*pid))
+            .collect();
+        if !remaining_descendants.is_empty() {
+            for &pid in &remaining_descendants {
+                let _ = close_process(pid, false);
+            }
+            wait_for_processes_to_exit(&remaining_descendants, Duration::from_secs(2));
+            let stubborn: Vec<u32> = remaining_descendants
+                .into_iter()
+                .filter(|pid| process_exists(*pid))
+                .collect();
+            for &pid in &stubborn {
+                let _ = close_process(pid, true);
+            }
+            if !stubborn.is_empty() {
+                wait_for_processes_to_exit(&stubborn, Duration::from_secs(1));
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn current_unix_uid() -> Option<u32> {
     Command::new("id")
@@ -503,8 +716,11 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
                 let process_name = process_names.get(&pid).map(String::as_str);
                 #[cfg(target_os = "macos")]
                 let bundle_identifier = read_macos_app_bundle_identifier(&command, process_name);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]
                 let bundle_identifier: Option<String> = None;
+                #[cfg(target_os = "linux")]
+                let is_codex_desktop = is_linux_codex_desktop_process(pid, &command, process_name);
+                #[cfg(not(target_os = "linux"))]
                 let is_codex_desktop = is_macos_codex_desktop_process(
                     &command,
                     process_name,
@@ -520,7 +736,12 @@ fn find_codex_processes() -> anyhow::Result<(Vec<u32>, usize)> {
                 }
 
                 let is_ide_plugin = is_ide_plugin_process(&lowercase_command);
-                let is_app_server = lowercase_command.contains("codex app-server");
+                let is_app_server = !is_codex_desktop
+                    && (lowercase_command.contains("codex app-server")
+                        || (is_codex_cli
+                            && command
+                                .split_whitespace()
+                                .any(|arg| matches!(arg, "app-server" | "exec-server"))));
                 let has_tty = tty != "??" && tty != "?";
 
                 if is_ide_plugin || is_app_server {
@@ -569,7 +790,8 @@ fn read_unix_process_names() -> HashMap<u32, String> {
         .collect()
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn is_macos_codex_desktop_process(
     command: &str,
     process_name: Option<&str>,
@@ -629,6 +851,184 @@ fn read_macos_app_bundle_identifier(command: &str, process_name: Option<&str>) -
         .get("CFBundleIdentifier")?
         .as_string()
         .map(str::to_owned)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn linux_command_has_helper_type_flag(command: &str) -> bool {
+    command
+        .split_whitespace()
+        .any(|arg| arg.starts_with("--type="))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_command_executable_path(command: &str) -> Option<std::path::PathBuf> {
+    let trimmed = command.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if let Some(quoted) = trimmed.strip_prefix('"') {
+        quoted.split_once('"').map(|(path, _)| path)?
+    } else {
+        trimmed.split_whitespace().next()?
+    };
+    if token.starts_with('/') {
+        Some(std::path::PathBuf::from(token))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_process_executable_path(
+    pid: u32,
+    command: &str,
+) -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        let raw = path.to_string_lossy();
+        let cleaned = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+        if !cleaned.is_empty() && cleaned.starts_with('/') {
+            return Some(std::path::PathBuf::from(cleaned));
+        }
+    }
+    linux_command_executable_path(command)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn is_linux_codex_desktop_executable(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let lower_name = file_name.to_ascii_lowercase();
+    if lower_name != "chatgpt" && lower_name != "codex" {
+        return false;
+    }
+
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("resources"))
+    {
+        return false;
+    }
+
+    let resources_dir = parent.join("resources");
+    let has_desktop_resources =
+        resources_dir.join("app.asar").is_file() || resources_dir.join("app").is_dir();
+    if !has_desktop_resources {
+        return false;
+    }
+
+    parent.join("codex-launcher").is_file()
+        || resources_dir.join("codex").is_file()
+        || std::fs::read_to_string(resources_dir.join("owl-app.ini"))
+            .map(|content| {
+                content
+                    .to_ascii_lowercase()
+                    .contains("userdatadirectoryname=codex")
+            })
+            .unwrap_or(false)
+        || std::fs::read_to_string(resources_dir.join("linux-package-metadata.json"))
+            .map(|content| content.to_ascii_lowercase().contains("codex"))
+            .unwrap_or(false)
+        || lower_name == "codex"
+        || parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("codex"))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn linux_desktop_executable_for_pid(
+    pid: u32,
+    command: &str,
+    process_name: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if command.to_ascii_lowercase().contains("codex-switcher")
+        || linux_command_has_helper_type_flag(command)
+    {
+        return None;
+    }
+    if let Some(name) = process_name {
+        let lower = name.to_ascii_lowercase();
+        if lower != "chatgpt" && lower != "codex" {
+            return None;
+        }
+    }
+    let executable = linux_process_executable_path(pid, command)?;
+    is_linux_codex_desktop_executable(&executable).then_some(executable)
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_codex_desktop_process(
+    pid: u32,
+    command: &str,
+    process_name: Option<&str>,
+) -> bool {
+    linux_desktop_executable_for_pid(pid, command, process_name).is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_linux_codex_desktop(path: &std::path::Path) -> bool {
+    if !path.is_file() || !is_linux_codex_desktop_executable(path) {
+        return false;
+    }
+
+    let mut setsid = Command::new("setsid");
+    setsid
+        .arg("-f")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID");
+    if let Some(home) = dirs::home_dir() {
+        setsid.current_dir(home);
+    }
+    if setsid.status().map(|s| s.success()).unwrap_or(false) {
+        return true;
+    }
+
+    let mut command = Command::new(path);
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .env_remove("DESKTOP_STARTUP_ID");
+    if let Some(home) = dirs::home_dir() {
+        command.current_dir(home);
+    }
+    command.spawn().is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_codex_desktop_app() -> Option<std::path::PathBuf> {
+    let mut candidates = vec![
+        std::path::PathBuf::from("/usr/lib/chatgpt/ChatGPT"),
+        std::path::PathBuf::from("/opt/ChatGPT/ChatGPT"),
+        std::path::PathBuf::from("/usr/lib/codex/Codex"),
+        std::path::PathBuf::from("/opt/Codex/Codex"),
+        std::path::PathBuf::from("/usr/lib/openai-codex-desktop/codex"),
+    ];
+
+    if let Ok(resolved) = std::fs::canonicalize("/usr/bin/chatgpt") {
+        if let Some(parent) = resolved.parent() {
+            candidates.push(parent.join("ChatGPT"));
+            candidates.push(parent.join("Codex"));
+        }
+    }
+
+    candidates
+        .into_iter()
+        .find(|path| path.is_file() && is_linux_codex_desktop_executable(path))
 }
 
 #[cfg(windows)]
@@ -1235,6 +1635,61 @@ mod tests {
         assert!(!super::is_windows_codex_shortcut_name("codex-switcher.lnk"));
         assert!(!super::is_windows_codex_shortcut_name("Codex.txt"));
     }
+
+    #[test]
+    fn linux_desktop_detection_accepts_chatgpt_codex_and_rejects_helpers_and_cli() {
+        let base = std::env::temp_dir().join(format!(
+            "codex-switcher-linux-desktop-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let chatgpt_dir = base.join("chatgpt");
+        let chatgpt_resources = chatgpt_dir.join("resources");
+        std::fs::create_dir_all(&chatgpt_resources).unwrap();
+        let chatgpt_exe = chatgpt_dir.join("ChatGPT");
+        let bundled_codex = chatgpt_resources.join("codex");
+        std::fs::write(&chatgpt_exe, "").unwrap();
+        std::fs::write(chatgpt_dir.join("codex-launcher"), "").unwrap();
+        std::fs::write(chatgpt_resources.join("app.asar"), "").unwrap();
+        std::fs::write(&bundled_codex, "").unwrap();
+
+        let aur_dir = base.join("openai-codex-desktop");
+        std::fs::create_dir_all(aur_dir.join("resources")).unwrap();
+        let aur_exe = aur_dir.join("codex");
+        std::fs::write(&aur_exe, "").unwrap();
+        std::fs::write(aur_dir.join("resources").join("app.asar"), "").unwrap();
+
+        let cli_dir = base.join("bin");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli_exe = cli_dir.join("codex");
+        std::fs::write(&cli_exe, "").unwrap();
+
+        let unrelated_dir = base.join("other-electron");
+        std::fs::create_dir_all(unrelated_dir.join("resources")).unwrap();
+        let unrelated_exe = unrelated_dir.join("ChatGPT");
+        std::fs::write(&unrelated_exe, "").unwrap();
+        std::fs::write(unrelated_dir.join("resources").join("app.asar"), "").unwrap();
+
+        assert!(super::is_linux_codex_desktop_executable(&chatgpt_exe));
+        assert!(super::is_linux_codex_desktop_executable(&aur_exe));
+        assert!(!super::is_linux_codex_desktop_executable(&bundled_codex));
+        assert!(!super::is_linux_codex_desktop_executable(&cli_exe));
+        assert!(!super::is_linux_codex_desktop_executable(&unrelated_exe));
+        assert!(!super::is_linux_codex_desktop_executable(
+            std::path::Path::new("ChatGPT")
+        ));
+
+        assert!(!super::linux_command_has_helper_type_flag(
+            "/usr/lib/chatgpt/ChatGPT"
+        ));
+        assert!(super::linux_command_has_helper_type_flag(
+            "/usr/lib/chatgpt/ChatGPT --type=renderer --user-data-dir=/home/u/.config/Codex"
+        ));
+        assert!(super::linux_command_has_helper_type_flag(
+            "/usr/lib/chatgpt/ChatGPT --type=zygote --no-zygote-sandbox"
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1312,8 +1767,33 @@ fn open_codex_app_blocking() -> Result<(), String> {
         return Err("Codex app is not installed or could not be opened".to_string());
     }
 
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(path) = find_linux_codex_desktop_app() {
+            if spawn_linux_codex_desktop(&path) {
+                return Ok(());
+            }
+        }
+
+        for desktop_id in ["chatgpt", "codex", "openai-codex-desktop"] {
+            let mut command = Command::new("gtk-launch");
+            command
+                .arg(desktop_id)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .env_remove("XDG_ACTIVATION_TOKEN")
+                .env_remove("DESKTOP_STARTUP_ID");
+            if command_succeeds(&mut command) {
+                return Ok(());
+            }
+        }
+
+        return Err("Codex app is not installed or could not be opened".to_string());
+    }
+
     #[allow(unreachable_code)]
-    Err("Opening Codex app is only supported on macOS and Windows".to_string())
+    Err("Opening Codex app is only supported on macOS, Windows, and Linux".to_string())
 }
 
 fn command_succeeds(command: &mut Command) -> bool {

@@ -8,10 +8,14 @@ use crate::auth::{
 };
 use crate::types::{
     parse_chatgpt_id_token_claims, AccountInfo, AccountsStore, AuthData, AuthDotJson,
-    ImportAccountsSummary, StoredAccount,
+    ImportAccountsSummary, StoredAccount, SwitchAccountResult,
 };
 
-use super::process::ensure_codex_not_running;
+#[cfg(not(test))]
+use super::process::{
+    check_desktop_auto_restart_before_switch, close_desktops_for_switch_blocking,
+    reopen_desktop_targets_blocking,
+};
 
 use anyhow::Context;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -131,7 +135,7 @@ pub async fn add_account_from_auth_json_text(
 
 /// Switch to a different account
 #[tauri::command]
-pub async fn switch_account(account_id: String) -> Result<(), String> {
+pub async fn switch_account(account_id: String) -> Result<SwitchAccountResult, String> {
     switch_account_by_id(&account_id).await
 }
 
@@ -169,7 +173,7 @@ fn live_auth_matches_account(account: &StoredAccount, live: &AuthDotJson) -> boo
     }
 }
 
-pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
+pub async fn switch_account_by_id(account_id: &str) -> Result<SwitchAccountResult, String> {
     let _auth_guard = AUTH_OPERATION_LOCK.lock().await;
     let mut store = load_accounts().map_err(|e| e.to_string())?;
 
@@ -191,14 +195,57 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
                 if sync_active_account_tokens(&mut store, auth) {
                     save_accounts(&store).map_err(|e| e.to_string())?;
                 }
-                return Ok(());
+                return Ok(SwitchAccountResult::default());
             }
         }
     }
 
     // Tests must never inspect or terminate a developer's real Codex process.
     #[cfg(not(test))]
-    ensure_codex_not_running()?;
+    let (closed_desktop_targets, pre_refreshed_account) = {
+        let needs_desktop_restart =
+            tokio::task::spawn_blocking(check_desktop_auto_restart_before_switch)
+                .await
+                .map_err(|e| e.to_string())??;
+
+        if needs_desktop_restart {
+            // Refresh non-active target tokens before closing desktop so offline or
+            // revoked refresh tokens abort cleanly without closing the desktop app.
+            let refreshed = if !already_active {
+                Some(
+                    ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
+                        .await
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+
+            let closed_targets = tokio::task::spawn_blocking(close_desktops_for_switch_blocking)
+                .await
+                .map_err(|e| e.to_string())??;
+
+            (closed_targets, refreshed)
+        } else {
+            (Vec::new(), None)
+        }
+    };
+
+    #[cfg(test)]
+    let (closed_desktop_targets, pre_refreshed_account): (
+        Vec<super::process::DesktopTarget>,
+        Option<StoredAccount>,
+    ) = (Vec::new(), None);
+
+    // Reload store and live auth after closing desktop so we keep both any
+    // pre-refreshed target tokens and any tokens rotated by desktop before exit.
+    let mut store = load_accounts().map_err(|e| e.to_string())?;
+    let target_index = store
+        .accounts
+        .iter()
+        .position(|account| account.id == account_id)
+        .ok_or_else(|| format!("Account not found: {account_id}"))?;
+    let live_auth = read_current_auth().map_err(|e| e.to_string())?;
 
     // ChatGPT rotates single-use refresh tokens. Preserve the latest token
     // before replacing auth.json, otherwise switching back restores a stale one.
@@ -215,9 +262,12 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
         }
     }
 
-    let account = ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
-        .await
-        .map_err(|e| e.to_string())?;
+    let account = match pre_refreshed_account {
+        Some(account) => account,
+        None => ensure_chatgpt_tokens_fresh_locked(&store.accounts[target_index])
+            .await
+            .map_err(|e| e.to_string())?,
+    };
 
     // Write to ~/.codex/auth.json
     switch_to_account(&account).map_err(|e| e.to_string())?;
@@ -251,7 +301,35 @@ pub async fn switch_account_by_id(account_id: &str) -> Result<(), String> {
         }
     }
 
-    Ok(())
+    #[cfg(not(test))]
+    let result = if !closed_desktop_targets.is_empty() {
+        match tokio::task::spawn_blocking(move || {
+            reopen_desktop_targets_blocking(&closed_desktop_targets)
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|res| res)
+        {
+            Ok(()) => SwitchAccountResult {
+                desktop_restarted: true,
+                desktop_reopen_error: None,
+            },
+            Err(error) => SwitchAccountResult {
+                desktop_restarted: false,
+                desktop_reopen_error: Some(error),
+            },
+        }
+    } else {
+        SwitchAccountResult::default()
+    };
+
+    #[cfg(test)]
+    let result = {
+        let _ = closed_desktop_targets;
+        SwitchAccountResult::default()
+    };
+
+    Ok(result)
 }
 
 /// Remove an account

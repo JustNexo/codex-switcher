@@ -3,6 +3,7 @@ import type {
   AccountInfo,
   UsageInfo,
   AccountWithUsage,
+  SwitchAccountResult,
   WarmupSummary,
   ImportAccountsSummary,
 } from "../types";
@@ -280,8 +281,9 @@ export function useAccounts() {
   const switchAccount = useCallback(
     async (accountId: string) => {
       try {
-        await invokeBackend("switch_account", { accountId });
+        const result = await invokeBackend<SwitchAccountResult>("switch_account", { accountId });
         await loadAccounts(true); // Preserve usage data
+        return result;
       } catch (err) {
         throw err;
       }

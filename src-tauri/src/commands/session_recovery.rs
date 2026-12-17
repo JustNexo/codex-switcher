@@ -85,12 +85,25 @@ pub async fn resume_codex_session_recovery(
     .await
 }
 
+pub(crate) async fn resume_pending_sessions_with_callback(
+    on_progress: impl Fn(RecoveryProgress),
+) -> Result<SessionRecoveryReport, String> {
+    resume_pending_sessions(on_progress).await
+}
+
 async fn resume_pending_sessions(
     on_progress: impl Fn(RecoveryProgress),
 ) -> Result<SessionRecoveryReport, String> {
     let _guard = RECOVERY_LOCK.lock().await;
     let sessions =
         std::mem::take(&mut *PENDING_SESSIONS.lock().map_err(|error| error.to_string())?);
+    #[cfg(not(test))]
+    if !sessions.is_empty() {
+        let _ = tokio::task::spawn_blocking(|| {
+            super::process::wait_for_desktop_ready_blocking(std::time::Duration::from_secs(10));
+        })
+        .await;
+    }
     let home = crate::auth::get_codex_home().map_err(|error| error.to_string())?;
     Ok(recover_sessions(
         sessions,
@@ -212,6 +225,18 @@ fn codex_binary() -> PathBuf {
             }
         }
     }
+    // Desktop-launched apps on Linux may have an older /usr/bin/codex in PATH;
+    // prefer the bundled CLI shipped with ChatGPT/Codex desktop when present.
+    #[cfg(target_os = "linux")]
+    for candidate in [
+        "/usr/lib/chatgpt/resources/codex",
+        "/opt/ChatGPT/resources/codex",
+    ] {
+        let binary = Path::new(candidate);
+        if binary.is_file() {
+            return binary.to_path_buf();
+        }
+    }
     "codex".into()
 }
 
@@ -242,7 +267,13 @@ async fn open_desktop_thread(id: String) -> Result<(), String> {
         command
     };
     #[cfg(not(any(target_os = "macos", windows)))]
-    let mut command = tokio::process::Command::new("xdg-open");
+    let mut command = {
+        let mut command = tokio::process::Command::new("xdg-open");
+        command
+            .env_remove("XDG_ACTIVATION_TOKEN")
+            .env_remove("DESKTOP_STARTUP_ID");
+        command
+    };
     // Explorer's exit status does not reliably report URL activation. On Windows,
     // use the registered protocol handler via Start-Process and verify delivery below.
     #[cfg(not(windows))]
@@ -303,10 +334,7 @@ where
     let needs_queue = pending.is_none();
     let mut delivery = pending.unwrap_or_else(|| RecoveryReceipt {
         offset: length,
-        prompt: format!(
-            "{CONTINUE_PROMPT}\n\n[Codex Switcher recovery: {}]",
-            uuid::Uuid::new_v4()
-        ),
+        prompt: CONTINUE_PROMPT.to_string(),
         queued: false,
         queue_error: None,
     });
@@ -529,22 +557,65 @@ fn session_id(path: &Path) -> Option<String> {
     Some(id.to_owned())
 }
 
-fn has_usage_limit_failure(path: &Path) -> bool {
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
-    let mut read_failed = false;
-    let blocked =
-        has_usage_limit_failure_lines(BufReader::new(file).lines().map_while(|line| match line {
-            Ok(line) => Some(line),
-            Err(_) => {
-                read_failed = true;
-                None
-            }
-        }));
-    blocked && !read_failed
+pub(crate) fn is_root_user_session(path: &Path) -> bool {
+    session_id(path).is_some()
 }
 
+pub(crate) fn active_usage_limit_failure_offset(path: &Path) -> Option<u64> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut offset: u64 = 0;
+    let mut limit_offset: Option<u64> = None;
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(bytes_read) => {
+                offset += bytes_read as u64;
+                let trimmed = line.trim_end_matches(['\r', '\n']);
+                let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+                    // A partial record may contain a later resume or completion.
+                    limit_offset = None;
+                    continue;
+                };
+                let payload = &value["payload"];
+                if value["type"] == "response_item"
+                    && payload["type"] == "message"
+                    && payload["role"] == "user"
+                {
+                    limit_offset = None;
+                }
+                // Never match error text quoted in messages, tool results, or metadata.
+                if value.get("type").and_then(Value::as_str) != Some("event_msg") {
+                    continue;
+                }
+                match payload["type"].as_str() {
+                    Some("task_started" | "turn_started" | "user_message" | "turn_aborted") => {
+                        limit_offset = None;
+                    }
+                    Some("task_complete" | "turn_failed") => {
+                        limit_offset = is_usage_limit_error(&payload["error"]).then_some(offset);
+                    }
+                    Some("error") => {
+                        limit_offset = is_usage_limit_error(payload).then_some(offset);
+                    }
+                    _ => {}
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+
+    limit_offset
+}
+
+fn has_usage_limit_failure(path: &Path) -> bool {
+    active_usage_limit_failure_offset(path).is_some()
+}
+
+#[cfg(test)]
 fn has_usage_limit_failure_lines<I>(lines: I) -> bool
 where
     I: IntoIterator<Item = String>,

@@ -112,25 +112,25 @@ export function ResetCreditsMenu({
         onClick={() => setIsOpen((open) => !open)}
         className={
           compact
-            ? `flex min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2 py-1 text-[11px] leading-none transition-colors hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-sky-400/60 ${tone.container} ${tone.text}`
-            : `flex max-w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-xs transition-colors hover:brightness-95 focus:outline-none focus:ring-2 focus:ring-sky-400/60 ${tone.container}`
+            ? `flex min-w-0 max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs leading-none transition-colors duration-150 hover:brightness-95 focus:outline-none ${tone.container} ${tone.text}`
+            : `flex max-w-full items-center gap-2 rounded-lg border px-2.5 py-1 text-xs transition-colors duration-150 hover:brightness-95 focus:outline-none ${tone.container}`
         }
-        title={`${countLabel} · ${nextExpiryLabel} · Click for expiry details`}
+        title={`${countLabel}, ${nextExpiryLabel}`}
       >
         <span
           className={
             compact
-              ? "shrink-0 whitespace-nowrap font-semibold"
-              : `whitespace-nowrap rounded-full border px-2.5 py-0.5 font-medium ${tone.badge}`
+              ? "shrink-0 whitespace-nowrap font-semibold tabular-nums"
+              : `whitespace-nowrap rounded-md border px-2 py-0.5 font-medium tabular-nums ${tone.badge}`
           }
         >
           {countLabel}
         </span>
-        <span className={`truncate ${compact ? "" : tone.text}`}>
-          · {nextExpiryLabel}
+        <span className={`truncate tabular-nums ${compact ? "" : tone.text}`}>
+          {nextExpiryLabel}
         </span>
         <svg
-          className={`h-3 w-3 shrink-0 transition-transform ${isOpen ? "rotate-180" : ""}`}
+          className={`h-3 w-3 shrink-0 transition-transform duration-150 ${isOpen ? "rotate-180" : ""}`}
           viewBox="0 0 12 12"
           fill="none"
           aria-hidden="true"
@@ -150,13 +150,13 @@ export function ResetCreditsMenu({
           id={popupId}
           role="dialog"
           aria-label="Reset credit expiry details"
-          className="absolute right-0 top-full z-30 mt-2 w-80 max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-gray-200 bg-white text-left shadow-xl dark:border-gray-700 dark:bg-gray-900"
+          className="absolute right-0 top-full z-30 mt-2 w-80 max-w-[calc(100vw-3rem)] overflow-hidden rounded-xl border border-zinc-200 bg-white text-left shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
         >
-          <div className="flex items-center justify-between border-b border-gray-100 px-3 py-2.5 dark:border-gray-800">
-            <span className="text-xs font-semibold text-gray-900 dark:text-gray-100">
+          <div className="flex items-center justify-between border-b border-zinc-100 px-3 py-2.5 dark:border-zinc-800">
+            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
               Available resets
             </span>
-            <span className="text-[11px] text-gray-500 dark:text-gray-400">
+            <span className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
               {count}
             </span>
           </div>
@@ -164,16 +164,16 @@ export function ResetCreditsMenu({
             {availableCredits.map((credit, index) => (
               <div
                 key={credit.id}
-                className="flex items-start gap-2.5 px-3 py-2.5 text-xs"
+                className="flex items-start gap-2.5 px-3 py-2 text-xs"
               >
-                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full font-semibold ${tone.badge}`}>
+                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md font-semibold tabular-nums ${tone.badge}`}>
                   {index + 1}
                 </span>
                 <div className="min-w-0">
-                  <div className="truncate font-medium text-gray-800 dark:text-gray-200">
+                  <div className="truncate font-medium text-zinc-800 dark:text-zinc-200">
                     {credit.title?.trim() || `Reset ${index + 1}`}
                   </div>
-                  <div className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                  <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
                     {formatExpiryDetail(credit.expires_at)}
                   </div>
                 </div>
@@ -181,12 +181,12 @@ export function ResetCreditsMenu({
             ))}
           </div>
           {unknownDetails > 0 && (
-            <div className="px-3 py-2 text-xs text-gray-500 dark:text-gray-400">
-              {unknownDetails} {unknownDetails === 1 ? "reset has" : "resets have"} no individual expiry details from OpenAI.
+            <div className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">
+              {unknownDetails} {unknownDetails === 1 ? "reset has" : "resets have"} no expiry details from OpenAI.
             </div>
           )}
-          <div className="border-t border-gray-100 px-3 py-2 text-[10px] text-gray-400 dark:border-gray-800 dark:text-gray-500">
-            Times shown in your local time
+          <div className="border-t border-zinc-100 px-3 py-2 text-xs text-zinc-400 dark:border-zinc-800 dark:text-zinc-500">
+            Local time
           </div>
         </div>
       )}

@@ -5,9 +5,11 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum DesktopTarget {
+pub(crate) enum DesktopTarget {
     #[cfg(any(target_os = "macos", test))]
     MacBundle(String),
+    #[cfg(any(target_os = "linux", test))]
+    LinuxExecutable(String),
     #[cfg(any(windows, test))]
     WindowsExecutable(String),
     #[cfg(any(windows, test))]
@@ -15,8 +17,8 @@ enum DesktopTarget {
 }
 
 pub(super) struct CapturedDesktop {
-    pid: u32,
-    target: DesktopTarget,
+    pub(super) pid: u32,
+    pub(super) target: DesktopTarget,
 }
 
 pub(super) fn desktop_pids(desktops: &[CapturedDesktop]) -> Vec<u32> {
@@ -43,7 +45,7 @@ pub async fn get_codex_reopen_info() -> Result<CodexReopenInfo, String> {
         let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
         let desktops = capture_desktops(&pids)?;
         Ok(CodexReopenInfo {
-            supported: cfg!(any(target_os = "macos", windows)),
+            supported: cfg!(any(target_os = "macos", target_os = "linux", windows)),
             desktop_count: desktops.len(),
         })
     })
@@ -108,7 +110,33 @@ pub(super) fn capture_desktops(pids: &[u32]) -> Result<Vec<CapturedDesktop>, Str
         }
     }
 
-    #[cfg(not(any(target_os = "macos", windows)))]
+    #[cfg(target_os = "linux")]
+    {
+        let names = super::read_unix_process_names();
+        for &pid in pids {
+            let output = super::Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                continue;
+            }
+            let command = String::from_utf8_lossy(&output.stdout);
+            let name = names.get(&pid).map(String::as_str);
+            if let Some(executable) =
+                super::linux_desktop_executable_for_pid(pid, command.trim(), name)
+            {
+                if let Some(path_str) = executable.to_str() {
+                    desktops.push(CapturedDesktop {
+                        pid,
+                        target: DesktopTarget::LinuxExecutable(path_str.to_string()),
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = (pids, &mut desktops);
     Ok(desktops)
 }
@@ -218,7 +246,10 @@ fn valid_windows_app_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "._-!".contains(c))
 }
 
-fn closed_targets(desktops: Vec<CapturedDesktop>, killed_pids: &[u32]) -> Vec<DesktopTarget> {
+pub(super) fn closed_targets(
+    desktops: Vec<CapturedDesktop>,
+    killed_pids: &[u32],
+) -> Vec<DesktopTarget> {
     let mut targets = Vec::new();
     for desktop in desktops {
         if killed_pids.contains(&desktop.pid) && !targets.contains(&desktop.target) {
@@ -260,6 +291,33 @@ fn take_targets(
     Ok(pending.take().expect("validated ticket").targets)
 }
 
+pub(crate) fn reopen_desktop_targets_blocking(targets: &[DesktopTarget]) -> Result<(), String> {
+    if targets.is_empty() {
+        return Ok(());
+    }
+    super::ensure_codex_not_running()?;
+    for target in targets {
+        if !launch_desktop(target) {
+            return Err("Could not launch Codex desktop. The account change was not undone. Open Codex manually.".into());
+        }
+    }
+    let confirmed = wait_for_desktops(
+        targets,
+        Duration::from_secs(20),
+        || {
+            let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
+            Ok(capture_desktops(&pids)?
+                .into_iter()
+                .map(|desktop| desktop.target)
+                .collect())
+        },
+    );
+    if !confirmed {
+        return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
@@ -267,25 +325,7 @@ pub async fn reopen_closed_codex_desktop(token: String) -> Result<(), String> {
             &mut *PENDING_REOPEN.lock().map_err(|e| e.to_string())?,
             &token,
         )?;
-        super::ensure_codex_not_running()?;
-        let expected = targets.clone();
-        for target in &targets {
-            if !launch_desktop(target) {
-                return Err("Could not launch Codex desktop. The account change was not undone. Open Codex manually.".into());
-            }
-        }
-        let confirmed = wait_for_desktops(
-            &expected,
-            Duration::from_secs(20),
-            || {
-                let (pids, _) = super::find_codex_processes().map_err(|e| e.to_string())?;
-                Ok(capture_desktops(&pids)?.into_iter().map(|desktop| desktop.target).collect())
-            },
-        );
-        if !confirmed {
-            return Err("Codex desktop did not appear within 20 seconds. The account change was not undone. Check the app or open it manually.".into());
-        }
-        Ok(())
+        reopen_desktop_targets_blocking(&targets)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -316,6 +356,10 @@ fn launch_desktop(target: &DesktopTarget) -> bool {
         DesktopTarget::MacBundle(bundle) => {
             is_codex_bundle(bundle)
                 && super::command_succeeds(super::Command::new("open").arg("-a").arg(bundle))
+        }
+        #[cfg(target_os = "linux")]
+        DesktopTarget::LinuxExecutable(path) => {
+            super::spawn_linux_codex_desktop(std::path::Path::new(path))
         }
         #[cfg(windows)]
         DesktopTarget::WindowsExecutable(path) => {
@@ -504,7 +548,27 @@ mod tests {
         assert!(take_targets(&mut expired, "expired").is_err());
     }
 
-    #[cfg(target_os = "macos")]
+    #[test]
+    fn linux_desktop_targets_deduplicate_and_confirm() {
+        let target = DesktopTarget::LinuxExecutable("/usr/lib/chatgpt/ChatGPT".into());
+        let desktops = vec![
+            CapturedDesktop {
+                pid: 10,
+                target: target.clone(),
+            },
+            CapturedDesktop {
+                pid: 11,
+                target: target.clone(),
+            },
+        ];
+        assert_eq!(closed_targets(desktops, &[10]), vec![target.clone()]);
+        assert!(wait_for_desktops(&[target.clone()], Duration::ZERO, || {
+            Ok(vec![target.clone()])
+        }));
+        assert!(!wait_for_desktops(&[target], Duration::ZERO, || Ok(vec![])));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "Read-only inspection of live desktop processes; run explicitly"]
     fn inspect_live_desktop_targets() {

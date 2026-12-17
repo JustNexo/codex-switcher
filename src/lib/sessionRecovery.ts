@@ -2,9 +2,10 @@ export const AUTO_RESUME_SESSIONS_STORAGE_KEY = "auto-resume-interrupted-codex-s
 
 export function readAutoResumeSessions(): boolean {
   try {
-    return window.localStorage.getItem(AUTO_RESUME_SESSIONS_STORAGE_KEY) === "true";
+    const stored = window.localStorage.getItem(AUTO_RESUME_SESSIONS_STORAGE_KEY);
+    return stored === null ? true : stored === "true";
   } catch {
-    return false;
+    return true;
   }
 }
 

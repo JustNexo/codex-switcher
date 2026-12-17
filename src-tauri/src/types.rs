@@ -40,6 +40,18 @@ fn default_close_behavior_prompt_enabled() -> bool {
     true
 }
 
+fn default_auto_restart_desktop_on_switch() -> bool {
+    true
+}
+
+fn default_auto_switch_on_limit() -> bool {
+    true
+}
+
+fn default_auto_resume_sessions() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -47,6 +59,12 @@ pub struct AppSettings {
     pub dock_display_mode: DockDisplayMode,
     #[serde(default = "default_close_behavior_prompt_enabled")]
     pub close_behavior_prompt_enabled: bool,
+    #[serde(default = "default_auto_restart_desktop_on_switch")]
+    pub auto_restart_desktop_on_switch: bool,
+    #[serde(default = "default_auto_switch_on_limit")]
+    pub auto_switch_on_limit: bool,
+    #[serde(default = "default_auto_resume_sessions")]
+    pub auto_resume_sessions: bool,
 }
 
 impl Default for AppSettings {
@@ -55,6 +73,9 @@ impl Default for AppSettings {
             tray_display_mode: TrayDisplayMode::default(),
             dock_display_mode: DockDisplayMode::default(),
             close_behavior_prompt_enabled: true,
+            auto_restart_desktop_on_switch: true,
+            auto_switch_on_limit: true,
+            auto_resume_sessions: true,
         }
     }
 }
@@ -448,6 +469,14 @@ pub struct ImportAccountsSummary {
     pub skipped_count: usize,
 }
 
+/// Result of switching accounts, including whether Codex/ChatGPT desktop was restarted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwitchAccountResult {
+    pub desktop_restarted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub desktop_reopen_error: Option<String>,
+}
+
 /// OAuth login information returned to frontend
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthLoginInfo {
@@ -547,6 +576,9 @@ mod tests {
         assert_eq!(settings.tray_display_mode, TrayDisplayMode::ActiveUsageText);
         assert_eq!(settings.dock_display_mode, DockDisplayMode::ShowInDock);
         assert!(settings.close_behavior_prompt_enabled);
+        assert!(settings.auto_restart_desktop_on_switch);
+        assert!(settings.auto_switch_on_limit);
+        assert!(settings.auto_resume_sessions);
     }
 }
 

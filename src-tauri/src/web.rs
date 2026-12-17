@@ -12,11 +12,14 @@ use tokio::runtime::Runtime;
 use crate::commands::{
     add_account_from_auth_json_text, add_account_from_file, cancel_login, check_codex_processes,
     complete_login, delete_account, export_accounts_full_encrypted_bytes,
-    export_accounts_slim_text, fetch_usage, get_account_usage_stats, get_active_account_info,
-    get_masked_account_ids, import_accounts_full_encrypted_bytes, import_accounts_slim_text,
-    kill_codex_processes, list_accounts, refresh_account_metadata, refresh_all_accounts_usage,
-    rename_account, set_masked_account_ids, start_login, switch_account, warmup_account,
-    warmup_all_accounts,
+    export_accounts_slim_text, fetch_usage, get_account_reset_credits, get_account_usage_stats,
+    get_active_account_info, get_cached_accounts_usage_stats, get_codex_reopen_info,
+    get_display_settings, get_masked_account_ids, import_accounts_full_encrypted_bytes,
+    import_accounts_slim_text, kill_codex_processes, list_accounts, open_codex_app,
+    refresh_account_metadata, refresh_all_accounts_usage, refresh_all_accounts_usage_stats,
+    rename_account, reopen_closed_codex_desktop, set_masked_account_ids, start_login,
+    switch_account, update_auto_restart_desktop_on_switch, update_auto_resume_sessions,
+    update_auto_switch_on_limit, warmup_account, warmup_all_accounts,
 };
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +27,22 @@ use crate::commands::{
 struct AccountIdArgs {
     #[serde(alias = "account_id")]
     account_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AccountUsageStatsArgs {
+    #[serde(alias = "account_id")]
+    account_id: String,
+    #[serde(default, alias = "force_refresh")]
+    force_refresh: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefreshAllStatsArgs {
+    #[serde(default, alias = "force_refresh")]
+    force_refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,6 +76,16 @@ struct MaskedIdsArgs {
 struct CloseCodexArgs {
     reopen_desktop: Option<bool>,
     force_close: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AutoRestartDesktopArgs {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReopenTokenArgs {
+    token: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -150,8 +179,19 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
             to_json(fetch_usage(&args.account_id).await?)
         }
         "get_account_usage_stats" => {
+            let args: AccountUsageStatsArgs = parse_args(payload)?;
+            to_json(get_account_usage_stats(args.account_id, args.force_refresh).await?)
+        }
+        "get_cached_accounts_usage_stats" => {
+            to_json(get_cached_accounts_usage_stats().await?)
+        }
+        "refresh_all_accounts_usage_stats" => {
+            let args: RefreshAllStatsArgs = parse_args(payload)?;
+            to_json(refresh_all_accounts_usage_stats(args.force_refresh).await?)
+        }
+        "get_account_reset_credits" => {
             let args: AccountIdArgs = parse_args(payload)?;
-            to_json(get_account_usage_stats(args.account_id).await?)
+            to_json(get_account_reset_credits(args.account_id).await?)
         }
         "refresh_account_metadata" => {
             let args: AccountIdArgs = parse_args(payload)?;
@@ -206,6 +246,25 @@ async fn invoke_web_command(command: &str, payload: Value) -> Result<Value, Stri
         "kill_codex_processes" => {
             let args: CloseCodexArgs = parse_args(payload)?;
             to_json(kill_codex_processes(args.reopen_desktop, args.force_close).await?)
+        }
+        "get_codex_reopen_info" => to_json(get_codex_reopen_info().await?),
+        "reopen_closed_codex_desktop" => {
+            let args: ReopenTokenArgs = parse_args(payload)?;
+            to_json(reopen_closed_codex_desktop(args.token).await?)
+        }
+        "open_codex_app" => to_json(open_codex_app().await?),
+        "get_display_settings" => to_json(get_display_settings()?),
+        "set_auto_restart_desktop_on_switch" => {
+            let args: AutoRestartDesktopArgs = parse_args(payload)?;
+            to_json(update_auto_restart_desktop_on_switch(args.enabled)?)
+        }
+        "set_auto_switch_on_limit" => {
+            let args: AutoRestartDesktopArgs = parse_args(payload)?;
+            to_json(update_auto_switch_on_limit(args.enabled)?)
+        }
+        "set_auto_resume_sessions" => {
+            let args: AutoRestartDesktopArgs = parse_args(payload)?;
+            to_json(update_auto_resume_sessions(args.enabled)?)
         }
         _ => Err(format!("Unsupported web command: {command}")),
     }

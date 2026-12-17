@@ -6,6 +6,7 @@ import {
   pickAuthJsonFile,
   type FileSource,
 } from "../lib/platform";
+import { CloseIcon } from "./Icons";
 
 interface AddAccountModalProps {
   isOpen: boolean;
@@ -48,7 +49,7 @@ export function AddAccountModal({
 
   const handleClose = () => {
     if (oauthPending) {
-      onCancelOAuth();
+      void onCancelOAuth();
     }
     resetForm();
     onClose();
@@ -63,7 +64,6 @@ export function AddAccountModal({
       setOauthPending(true);
       setLoading(false);
 
-      // Wait for completion
       await onCompleteOAuth();
       handleClose();
     } catch (err) {
@@ -84,7 +84,7 @@ export function AddAccountModal({
 
   const handleImportFile = async () => {
     if (!fileSource) {
-      setError("Please select an auth.json file");
+      setError("Select an auth.json file to import.");
       return;
     }
 
@@ -102,24 +102,32 @@ export function AddAccountModal({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
-        {/* Header */}
-        <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-          <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Add Account</h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-account-title"
+        className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+      >
+        <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-4 dark:border-zinc-800">
+          <h2 id="add-account-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            Add account
+          </h2>
           <button
+            type="button"
             onClick={handleClose}
-            className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+            aria-label="Close modal"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
           >
-            ✕
+            <CloseIcon className="h-4 w-4" />
           </button>
         </div>
 
-        {/* Tabs */}
-        <div className="flex border-b border-gray-100 dark:border-gray-800">
+        <div className="flex border-b border-zinc-100 dark:border-zinc-800">
           {(["oauth", "import"] as Tab[]).map((tab) => (
             <button
               key={tab}
+              type="button"
               onClick={() => {
                 if (tab === "import" && oauthPending) {
                   void onCancelOAuth().catch((err) => {
@@ -131,50 +139,53 @@ export function AddAccountModal({
                 setActiveTab(tab);
                 setError(null);
               }}
-              className={`flex-1 px-4 py-3 text-sm font-medium transition-colors ${activeTab === tab
-                  ? "text-gray-900 dark:text-gray-100 border-b-2 border-gray-900 dark:border-gray-100 -mb-px"
-                  : "text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300"
-                }`}
+              className={`flex-1 px-4 py-3 text-sm font-medium transition-colors duration-150 ${
+                activeTab === tab
+                  ? "-mb-px border-b-2 border-zinc-900 text-zinc-900 dark:border-zinc-100 dark:text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+              }`}
             >
-              {tab === "oauth" ? "ChatGPT Login" : "Import File"}
+              {tab === "oauth" ? "ChatGPT login" : "Import file"}
             </button>
           ))}
         </div>
 
-        {/* Content */}
-        <div className="p-5 space-y-4">
-          {/* Account name is optional; the backend derives one when blank. */}
+        <div className="space-y-4 p-5">
           <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-              Account Name (optional)
+            <label
+              htmlFor="add-account-name"
+              className="mb-1.5 block text-sm font-medium text-zinc-700 dark:text-zinc-300"
+            >
+              Account name (optional)
             </label>
             <input
+              id="add-account-name"
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Leave blank to use email"
-              className="w-full px-4 py-2.5 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-gray-900 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 transition-colors"
+              placeholder="Defaults to account email"
+              className="h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 placeholder-zinc-400 transition-colors duration-150 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:placeholder-zinc-500 dark:focus:border-zinc-500"
             />
           </div>
 
-          {/* Tab-specific content */}
           {activeTab === "oauth" && (
-            <div className="text-sm text-gray-500 dark:text-gray-400">
+            <div className="text-sm text-zinc-500 dark:text-zinc-400">
               {oauthPending ? (
-                <div className="text-center py-4">
-                  <div className="animate-spin h-8 w-8 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mx-auto mb-3"></div>
-                  <p className="text-gray-700 dark:text-gray-300 font-medium mb-2">Waiting for browser login...</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-                    Please open the following link in your browser to proceed:
+                <div className="py-3 text-center">
+                  <div className="mx-auto mb-3 h-7 w-7 animate-spin rounded-full border-2 border-zinc-900 border-t-transparent dark:border-zinc-100" />
+                  <p className="mb-3 font-medium text-zinc-800 dark:text-zinc-200">
+                    Waiting for browser login...
                   </p>
-                  <div className="flex items-center gap-2 mb-2 bg-gray-50 dark:bg-gray-800 p-2 rounded-lg border border-gray-200 dark:border-gray-700">
+                  <div className="mb-2 flex items-center gap-2 rounded-lg border border-zinc-200 bg-zinc-50 p-2 dark:border-zinc-700 dark:bg-zinc-800">
                     <input
                       type="text"
                       readOnly
+                      aria-label="Login URL"
                       value={authUrl}
-                      className="flex-1 bg-transparent border-none text-xs text-gray-600 dark:text-gray-300 focus:outline-none focus:ring-0 truncate"
+                      className="flex-1 truncate border-none bg-transparent text-xs text-zinc-600 focus:outline-none focus:ring-0 dark:text-zinc-300"
                     />
                     <button
+                      type="button"
                       onClick={() => {
                         void navigator.clipboard
                           .writeText(authUrl)
@@ -186,86 +197,88 @@ export function AddAccountModal({
                             setError("Clipboard unavailable. Copy the link manually.");
                           });
                       }}
-                      className={`px-3 py-1.5 border rounded text-xs font-medium transition-colors shrink-0 
-                        ${copied
-                          ? "bg-green-50 dark:bg-green-900/30 border-green-200 dark:border-green-700 text-green-700 dark:text-green-300"
-                          : "bg-white dark:bg-gray-900 border-gray-200 dark:border-gray-700 text-gray-700 dark:text-gray-200 hover:bg-gray-50 dark:hover:bg-gray-800"
-                        }`}
+                      className={`h-7 shrink-0 rounded-md border px-2.5 text-xs font-medium transition-colors duration-150 ${
+                        copied
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      }`}
                     >
-                      {copied ? "Copied!" : "Copy"}
+                      {copied ? "Copied" : "Copy"}
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         void openExternalUrl(authUrl);
                       }}
-                      className="px-3 py-1.5 bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 border border-gray-900 dark:border-gray-100 rounded text-xs font-medium text-white dark:text-gray-900 transition-colors shrink-0"
+                      className="h-7 shrink-0 rounded-md bg-zinc-900 px-2.5 text-xs font-medium text-white transition-colors duration-150 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                     >
                       Open
                     </button>
                   </div>
                   {!tauriRuntime && (
-                    <p className="text-xs text-amber-600">
-                      OAuth login must finish on the same host machine because the callback
-                      redirects to `localhost`.
+                    <p className="text-xs text-amber-600 dark:text-amber-400">
+                      Finish login on this host machine because OAuth redirects to localhost.
                     </p>
                   )}
                 </div>
               ) : (
-                <p>
-                  Click the button below to generate a login link.
-                  You will need to open it in your browser to authenticate.
-                </p>
+                <p>Generate a sign-in link to authenticate with ChatGPT in your browser.</p>
               )}
             </div>
           )}
 
           {activeTab === "import" && (
             <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-2">
-                Select auth.json file
+              <label
+                htmlFor="import-auth-json-browse"
+                className="mb-1.5 block text-sm font-medium text-zinc-700 dark:text-zinc-300"
+              >
+                Codex auth.json file
               </label>
               <div className="flex gap-2">
-                <div className="flex-1 px-4 py-2.5 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-600 dark:text-gray-300 truncate">
+                <div className="flex h-10 flex-1 items-center truncate rounded-lg border border-zinc-200 bg-zinc-50 px-3 text-sm text-zinc-600 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300">
                   {describeFileSource(fileSource)}
                 </div>
                 <button
-                  onClick={handleSelectFile}
-                  className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 border border-gray-200 dark:border-gray-700 rounded-lg text-sm font-medium text-gray-700 dark:text-gray-200 transition-colors whitespace-nowrap"
+                  id="import-auth-json-browse"
+                  type="button"
+                  onClick={() => void handleSelectFile()}
+                  className="h-10 shrink-0 rounded-lg border border-zinc-200 bg-zinc-100 px-3.5 text-sm font-medium text-zinc-700 transition-colors duration-150 hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
                 >
-                  Browse...
+                  Browse
                 </button>
               </div>
-              <p className="text-xs text-gray-400 dark:text-gray-500 mt-2">
-                Import credentials from an existing Codex auth.json file
-              </p>
             </div>
           )}
 
-          {/* Error */}
           {error && (
-            <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+            <div
+              role="alert"
+              className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300"
+            >
               {error}
             </div>
           )}
         </div>
 
-        {/* Footer */}
-        <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+        <div className="flex gap-3 border-t border-zinc-100 px-5 py-4 dark:border-zinc-800">
           <button
+            type="button"
             onClick={handleClose}
-            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
+            className="h-9 flex-1 rounded-lg bg-zinc-100 px-4 text-sm font-medium text-zinc-700 transition-colors duration-150 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
           >
             Cancel
           </button>
           <button
-            onClick={activeTab === "oauth" ? handleOAuthLogin : handleImportFile}
+            type="button"
+            onClick={() => void (activeTab === "oauth" ? handleOAuthLogin() : handleImportFile())}
             disabled={isPrimaryDisabled}
-            className="flex-1 px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+            className="h-9 flex-1 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
           >
             {loading
               ? "Adding..."
               : activeTab === "oauth"
-                ? "Generate Login Link"
+                ? "Generate login link"
                 : "Import"}
           </button>
         </div>

@@ -4,11 +4,15 @@ import type { CodexClosePreference } from "../lib/codexClosePreference";
 import { CHECK_FOR_UPDATES_EVENT } from "./UpdateChecker";
 import { invokeBackend, isTauriRuntime } from "../lib/platform";
 import type { DockDisplayMode } from "../types";
+import { CloseIcon } from "./Icons";
 
 type TrayDisplayMode = "icon_and_session" | "active_usage_text" | "hidden";
 interface DisplaySettings {
   tray_display_mode: TrayDisplayMode;
   dock_display_mode: DockDisplayMode | null;
+  auto_restart_desktop_on_switch: boolean;
+  auto_switch_on_limit: boolean;
+  auto_resume_sessions: boolean;
 }
 
 interface SettingsModalProps {
@@ -18,6 +22,7 @@ interface SettingsModalProps {
   onClosePreferenceChange: (value: CodexClosePreference) => void;
   autoResumeSessions: boolean;
   onAutoResumeSessionsChange: (value: boolean) => void;
+  onAutoRestartDesktopChanged?: () => void;
   onClose: () => void;
 }
 
@@ -28,6 +33,7 @@ export function SettingsModal({
   onClosePreferenceChange,
   autoResumeSessions,
   onAutoResumeSessionsChange,
+  onAutoRestartDesktopChanged,
   onClose,
 }: SettingsModalProps) {
   const [displaySettings, setDisplaySettings] = useState<DisplaySettings | null>(null);
@@ -42,9 +48,13 @@ export function SettingsModal({
     let active = true;
     void import("@tauri-apps/api/app")
       .then(({ getVersion }) => getVersion())
-      .then((version) => { if (active) setAppVersion(version); })
+      .then((version) => {
+        if (active) setAppVersion(version);
+      })
       .catch((err) => console.error("Failed to read app version:", err));
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [desktop]);
 
   const handleCheckForUpdates = () => {
@@ -66,21 +76,26 @@ export function SettingsModal({
   }, []);
 
   useEffect(() => {
-    if (!desktop) return;
+    if (!desktop) {
+      void loadDisplaySettings();
+      return;
+    }
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void import("@tauri-apps/api/event").then(async ({ listen }) => {
-      const stop = await listen("app-settings-changed", () => {
-        void loadDisplaySettings();
+    void import("@tauri-apps/api/event")
+      .then(async ({ listen }) => {
+        const stop = await listen("app-settings-changed", () => {
+          void loadDisplaySettings();
+        });
+        if (disposed) stop();
+        else {
+          unlisten = stop;
+          void loadDisplaySettings();
+        }
+      })
+      .catch((err) => {
+        if (!disposed) setError(String(err));
       });
-      if (disposed) stop();
-      else {
-        unlisten = stop;
-        void loadDisplaySettings();
-      }
-    }).catch((err) => {
-      if (!disposed) setError(String(err));
-    });
     return () => {
       disposed = true;
       requestId.current += 1;
@@ -93,7 +108,6 @@ export function SettingsModal({
     setError(null);
     try {
       await invokeBackend(command, { mode });
-      // Changing tray visibility can also adjust the Dock mode, and vice versa.
       await loadDisplaySettings();
     } catch (err) {
       requestId.current += 1;
@@ -103,107 +117,254 @@ export function SettingsModal({
     }
   };
 
-  const selectClassName = "w-full rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 px-3 py-2 text-sm text-gray-900 dark:text-gray-100 disabled:opacity-50";
+  const changeAutoRestartDesktop = async (enabled: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await invokeBackend("set_auto_restart_desktop_on_switch", { enabled });
+      await loadDisplaySettings();
+      onAutoRestartDesktopChanged?.();
+    } catch (err) {
+      requestId.current += 1;
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const changeAutoSwitchOnLimit = async (enabled: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await invokeBackend("set_auto_switch_on_limit", { enabled });
+      await loadDisplaySettings();
+    } catch (err) {
+      requestId.current += 1;
+      setError(String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const selectClassName =
+    "h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-sm text-zinc-900 transition-colors duration-150 focus:border-zinc-400 focus:outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:focus:border-zinc-500";
 
   return (
-    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-      <div role="dialog" aria-modal="true" aria-labelledby="settings-title" className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-md mx-4 shadow-xl">
-        <div className="p-5 border-b border-gray-100 dark:border-gray-800">
-          <h2 id="settings-title" className="text-lg font-semibold text-gray-900 dark:text-gray-100">Settings</h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-title"
+        className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white shadow-lg dark:border-zinc-800 dark:bg-zinc-900"
+      >
+        <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-4 dark:border-zinc-800">
+          <h2 id="settings-title" className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+            Settings
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close settings"
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+          >
+            <CloseIcon className="h-4 w-4" />
+          </button>
         </div>
-        <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto">
+
+        <div className="max-h-[65vh] space-y-4 overflow-y-auto p-5">
           {desktop && (
             <>
               {displaySettings ? (
-                <>
-                  <label htmlFor="tray-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Tray</label>
-                  <select
-                    id="tray-display-mode"
-                    value={displaySettings.tray_display_mode}
-                    disabled={saving}
-                    onChange={(event) => void changeDisplaySetting("set_tray_display_mode", event.target.value)}
-                    className={selectClassName}
-                  >
-                    <option value="icon_and_session">Icon + Session</option>
-                    <option value="active_usage_text">Hourly + Weekly</option>
-                    <option value="hidden">Hidden</option>
-                  </select>
+                <div className="space-y-3">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="tray-display-mode"
+                      className="block text-sm font-medium text-zinc-900 dark:text-zinc-100"
+                    >
+                      Tray display
+                    </label>
+                    <select
+                      id="tray-display-mode"
+                      value={displaySettings.tray_display_mode}
+                      disabled={saving}
+                      onChange={(event) =>
+                        void changeDisplaySetting("set_tray_display_mode", event.target.value)
+                      }
+                      className={selectClassName}
+                    >
+                      <option value="icon_and_session">Icon and session</option>
+                      <option value="active_usage_text">Hourly and weekly</option>
+                      <option value="hidden">Hidden</option>
+                    </select>
+                  </div>
+
                   {displaySettings.dock_display_mode !== null && (
-                    <>
-                      <label htmlFor="dock-display-mode" className="block text-sm font-medium text-gray-900 dark:text-gray-100">Dock Icon</label>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="dock-display-mode"
+                        className="block text-sm font-medium text-zinc-900 dark:text-zinc-100"
+                      >
+                        Dock icon
+                      </label>
                       <select
                         id="dock-display-mode"
                         value={displaySettings.dock_display_mode}
                         disabled={saving}
-                        onChange={(event) => void changeDisplaySetting("set_dock_display_mode", event.target.value)}
+                        onChange={(event) =>
+                          void changeDisplaySetting("set_dock_display_mode", event.target.value)
+                        }
                         className={selectClassName}
                       >
                         <option value="show_in_dock">Show in Dock</option>
-                        <option value="menu_bar_only">Menu Bar Only</option>
+                        <option value="menu_bar_only">Menu bar only</option>
                       </select>
-                      <p className="text-xs text-gray-500 dark:text-gray-400">At least one of the Dock or tray icons stays visible so you can reopen Codex Switcher.</p>
-                    </>
+                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Either the Dock icon or tray icon stays visible.
+                      </p>
+                    </div>
                   )}
-                </>
-              ) : !error && <p className="text-sm text-gray-500 dark:text-gray-400">Loading display settings...</p>}
-              {error && <p role="alert" className="text-sm text-red-600 dark:text-red-300">Could not update display settings: {error}</p>}
-              <div className="border-t border-gray-100 dark:border-gray-800" />
+                </div>
+              ) : (
+                !error && <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading settings...</p>
+              )}
+              {error && (
+                <p role="alert" className="text-sm text-red-600 dark:text-red-400">
+                  Could not update settings: {error}
+                </p>
+              )}
+              <div className="border-t border-zinc-100 dark:border-zinc-800" />
             </>
           )}
+
           {desktop && (
             <>
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-gray-900 dark:text-gray-100">App updates</p>
-                  <p className="text-xs text-gray-500 dark:text-gray-400">
-                    {appVersion ? `Version v${appVersion}. ` : ""}Checks automatically on launch and every 6 hours.
+                  <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">Updates</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+                    {appVersion ? `v${appVersion}, checks every 6h` : "Checks every 6h"}
                   </p>
                 </div>
-                <button type="button" onClick={handleCheckForUpdates}
-                  className="shrink-0 rounded-lg border border-gray-300 dark:border-gray-700 px-3 py-2 text-xs font-medium text-gray-900 dark:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800">
-                  Check for Updates
+                <button
+                  type="button"
+                  onClick={handleCheckForUpdates}
+                  className="h-8 shrink-0 rounded-lg border border-zinc-200 px-3 text-xs font-medium text-zinc-800 transition-colors duration-150 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-100 dark:hover:bg-zinc-800"
+                >
+                  Check for updates
                 </button>
               </div>
-              <div className="border-t border-gray-100 dark:border-gray-800" />
+              <div className="border-t border-zinc-100 dark:border-zinc-800" />
             </>
           )}
-          <label htmlFor="codex-close-preference" className="block text-sm font-medium text-gray-900 dark:text-gray-100">
-            Codex close method
-          </label>
-          <select id="codex-close-preference" value={closePreference} onChange={(event) => onClosePreferenceChange(event.target.value as CodexClosePreference)} className={selectClassName}>
-            <option value="ask">Ask every time</option>
-            <option value="graceful">Gracefully close</option>
-            <option value="force">Force close</option>
-          </select>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            Graceful close lets Codex finish cleanup. Force close stops it immediately and may lose unsaved work.
-          </p>
-          <label htmlFor="desktop-reopen-preference" className="block text-sm font-medium text-gray-900 dark:text-gray-100">
-            Reopen Codex after close
-          </label>
-          <select id="desktop-reopen-preference" value={reopenPreference} onChange={(event) => onReopenPreferenceChange(event.target.value as DesktopReopenPreference)} className={selectClassName}>
-            <option value="ask">Ask every time</option>
-            <option value="always">Reopen desktop app</option>
-            <option value="never">Keep closed</option>
-          </select>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            Applies to detected Codex desktop apps on macOS and Windows. When switching accounts, the app reopens after the switch succeeds.
-          </p>
-          <label className="flex items-center gap-2 text-sm font-medium text-gray-900 dark:text-gray-100">
-            <input
-              type="checkbox"
-              checked={autoResumeSessions}
-              onChange={(event) => onAutoResumeSessionsChange(event.target.checked)}
-              className="h-4 w-4 accent-orange-600"
-            />
-            Auto-resume interrupted conversations after switching
-          </label>
-          <p className="text-sm text-gray-500 dark:text-gray-400">
-            With desktop reopening enabled, continue recent quota-stopped conversations after switching. On macOS, also continue running chats interrupted by the restart. Finished chats and chats waiting for input are left alone. Switcher checks that each continuation starts.
-          </p>
+
+          <div className="space-y-3">
+            <div className="space-y-1">
+              <label className="flex items-center gap-2.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                <input
+                  type="checkbox"
+                  checked={displaySettings?.auto_restart_desktop_on_switch ?? true}
+                  disabled={saving || !displaySettings}
+                  onChange={(event) => void changeAutoRestartDesktop(event.target.checked)}
+                  className="h-4 w-4 rounded accent-zinc-900 disabled:opacity-50 dark:accent-zinc-100"
+                />
+                <span>Restart Codex desktop on switch</span>
+              </label>
+              <p className="pl-6.5 text-xs text-zinc-500 dark:text-zinc-400">
+                Closes and reopens the desktop app. Terminal sessions stay open.
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="flex items-center gap-2.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                <input
+                  type="checkbox"
+                  checked={displaySettings?.auto_switch_on_limit ?? true}
+                  disabled={saving || !displaySettings}
+                  onChange={(event) => void changeAutoSwitchOnLimit(event.target.checked)}
+                  className="h-4 w-4 rounded accent-zinc-900 disabled:opacity-50 dark:accent-zinc-100"
+                />
+                <span>Auto-switch on usage limit</span>
+              </label>
+              <p className="pl-6.5 text-xs text-zinc-500 dark:text-zinc-400">
+                Picks the next account with quota (earliest reset first) and restarts Codex desktop.
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="flex items-center gap-2.5 text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                <input
+                  type="checkbox"
+                  checked={autoResumeSessions}
+                  onChange={(event) => onAutoResumeSessionsChange(event.target.checked)}
+                  className="h-4 w-4 rounded accent-zinc-900 dark:accent-zinc-100"
+                />
+                <span>Auto-resume interrupted chats</span>
+              </label>
+              <p className="pl-6.5 text-xs text-zinc-500 dark:text-zinc-400">
+                Continues quota-stopped and interrupted active chats after a switch.
+              </p>
+            </div>
+          </div>
+
+          <div className="border-t border-zinc-100 dark:border-zinc-800" />
+
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label
+                htmlFor="codex-close-preference"
+                className="block text-sm font-medium text-zinc-900 dark:text-zinc-100"
+              >
+                Close method
+              </label>
+              <select
+                id="codex-close-preference"
+                value={closePreference}
+                onChange={(event) =>
+                  onClosePreferenceChange(event.target.value as CodexClosePreference)
+                }
+                className={selectClassName}
+              >
+                <option value="ask">Ask every time</option>
+                <option value="graceful">Graceful close</option>
+                <option value="force">Force close</option>
+              </select>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Force close stops immediately and may lose unsaved work.
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="desktop-reopen-preference"
+                className="block text-sm font-medium text-zinc-900 dark:text-zinc-100"
+              >
+                After manual close
+              </label>
+              <select
+                id="desktop-reopen-preference"
+                value={reopenPreference}
+                onChange={(event) =>
+                  onReopenPreferenceChange(event.target.value as DesktopReopenPreference)
+                }
+                className={selectClassName}
+              >
+                <option value="ask">Ask every time</option>
+                <option value="always">Reopen desktop app</option>
+                <option value="never">Keep closed</option>
+              </select>
+            </div>
+          </div>
         </div>
-        <div className="flex justify-end p-5 border-t border-gray-100 dark:border-gray-800">
-          <button onClick={onClose} disabled={saving} className="px-4 py-2 text-sm font-medium rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-gray-200 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 disabled:opacity-50">Done</button>
+
+        <div className="flex justify-end border-t border-zinc-100 px-5 py-4 dark:border-zinc-800">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            className="h-9 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+          >
+            Done
+          </button>
         </div>
       </div>
     </div>

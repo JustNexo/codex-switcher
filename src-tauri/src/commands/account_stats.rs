@@ -1,89 +1,272 @@
-//! Account-scoped usage statistics from the Codex profile endpoint.
+//! Account-scoped usage statistics from the Codex profile endpoint, with local disk caching.
 
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::Context;
 use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, USER_AGENT},
     StatusCode,
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
-use crate::auth::{ensure_chatgpt_tokens_fresh, load_accounts, refresh_chatgpt_tokens};
+use crate::auth::{
+    ensure_chatgpt_tokens_fresh, get_config_dir, load_accounts, refresh_chatgpt_tokens,
+};
 use crate::types::{AuthData, AuthMode, StoredAccount};
 
 const CHATGPT_PROFILE_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/profiles/me";
 const CHATGPT_RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 const CODEX_USER_AGENT: &str = "codex-cli/1.0.0";
+const STATS_CACHE_FILE_NAME: &str = "stats-cache.json";
+const STATS_CACHE_VERSION: u32 = 1;
+const MAX_CONCURRENT_STATS_FETCHES: usize = 3;
 
-#[derive(Debug, Clone, Serialize)]
+static STATS_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn stats_cache_lock() -> &'static Mutex<()> {
+    STATS_CACHE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountUsageStats {
     pub account_id: String,
     pub available: bool,
     pub source: String,
+    #[serde(default)]
     pub generated_at: Option<String>,
+    #[serde(default)]
     pub stats_as_of: Option<String>,
+    #[serde(default)]
+    pub cached_at: Option<String>,
+    #[serde(default)]
     pub summary: AccountUsageSummary,
+    #[serde(default)]
     pub activity: AccountUsageActivity,
+    #[serde(default)]
     pub daily: Vec<AccountDailyUsage>,
+    #[serde(default)]
     pub top_invocations: Vec<AccountTopInvocation>,
+    #[serde(default)]
     pub reset_credits: Option<AccountResetCredits>,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AccountUsageSummary {
+    #[serde(default)]
     pub lifetime_tokens: Option<i64>,
+    #[serde(default)]
     pub peak_daily_tokens: Option<i64>,
+    #[serde(default)]
     pub longest_task_seconds: Option<i64>,
+    #[serde(default)]
     pub current_streak_days: Option<i64>,
+    #[serde(default)]
     pub longest_streak_days: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AccountUsageActivity {
+    #[serde(default)]
     pub fast_mode_percent: Option<f64>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub reasoning_effort_percent: Option<f64>,
+    #[serde(default)]
     pub skills_explored: Option<i64>,
+    #[serde(default)]
     pub total_skills_used: Option<i64>,
+    #[serde(default)]
     pub total_threads: Option<i64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountDailyUsage {
     pub date: String,
     pub tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountTopInvocation {
     pub kind: String,
     pub display_name: String,
     pub usage_count: i64,
+    #[serde(default)]
     pub plugin_id: Option<String>,
+    #[serde(default)]
     pub plugin_name: Option<String>,
+    #[serde(default)]
     pub skill_id: Option<String>,
+    #[serde(default)]
     pub skill_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountResetCredits {
     pub available_count: i64,
+    #[serde(default)]
     pub next_expires_at: Option<String>,
+    #[serde(default)]
     pub credits: Vec<AccountResetCredit>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccountResetCredit {
     pub id: String,
     pub reset_type: String,
     pub status: String,
+    #[serde(default)]
     pub granted_at: Option<String>,
+    #[serde(default)]
     pub expires_at: Option<String>,
+    #[serde(default)]
     pub redeem_started_at: Option<String>,
+    #[serde(default)]
     pub redeemed_at: Option<String>,
+    #[serde(default)]
     pub title: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RefreshAllStatsResult {
+    pub stats: Vec<AccountUsageStats>,
+    pub fetched_count: usize,
+    pub failed_count: usize,
+    pub failed_account_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StatsCacheFile {
+    #[serde(default = "default_cache_version")]
+    version: u32,
+    #[serde(default)]
+    entries: HashMap<String, AccountUsageStats>,
+}
+
+fn default_cache_version() -> u32 {
+    STATS_CACHE_VERSION
+}
+
+impl Default for StatsCacheFile {
+    fn default() -> Self {
+        Self {
+            version: STATS_CACHE_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+}
+
+fn get_stats_cache_file() -> anyhow::Result<PathBuf> {
+    Ok(get_config_dir()?.join(STATS_CACHE_FILE_NAME))
+}
+
+fn load_stats_cache_unlocked() -> StatsCacheFile {
+    let Ok(path) = get_stats_cache_file() else {
+        return StatsCacheFile::default();
+    };
+
+    if !path.exists() {
+        return StatsCacheFile::default();
+    }
+
+    let Ok(content) = fs::read_to_string(&path) else {
+        return StatsCacheFile::default();
+    };
+
+    serde_json::from_str::<StatsCacheFile>(&content).unwrap_or_default()
+}
+
+fn save_stats_cache_unlocked(cache: &StatsCacheFile) -> anyhow::Result<()> {
+    let path = get_stats_cache_file()?;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create config directory: {}", parent.display()))?;
+    }
+
+    let content =
+        serde_json::to_string_pretty(cache).context("Failed to serialize stats cache")?;
+    let temp_path = path.with_extension(format!("json.tmp.{}", uuid::Uuid::new_v4()));
+
+    fs::write(&temp_path, content)
+        .with_context(|| format!("Failed to write temp stats cache: {}", temp_path.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o600);
+        fs::set_permissions(&temp_path, perms)?;
+    }
+
+    fs::rename(&temp_path, &path).with_context(|| {
+        let _ = fs::remove_file(&temp_path);
+        format!("Failed to persist stats cache: {}", path.display())
+    })?;
+
+    Ok(())
+}
+
+fn read_cached_stats_entry(account_id: &str) -> Option<AccountUsageStats> {
+    let _guard = stats_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = load_stats_cache_unlocked();
+    cache
+        .entries
+        .get(account_id)
+        .filter(|entry| entry.available && entry.error.is_none())
+        .cloned()
+}
+
+fn write_cached_stats_entries(
+    updates: impl IntoIterator<Item = AccountUsageStats>,
+    valid_account_ids: Option<&HashSet<String>>,
+) -> anyhow::Result<HashMap<String, AccountUsageStats>> {
+    let _guard = stats_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = load_stats_cache_unlocked();
+
+    if let Some(valid_ids) = valid_account_ids {
+        cache.entries.retain(|id, _| valid_ids.contains(id));
+    }
+
+    for stats in updates {
+        if stats.available && stats.error.is_none() {
+            cache.entries.insert(stats.account_id.clone(), stats);
+        }
+    }
+
+    save_stats_cache_unlocked(&cache)?;
+    Ok(cache.entries)
+}
+
+fn read_cached_stats_for_accounts(accounts: &[StoredAccount]) -> Vec<AccountUsageStats> {
+    let _guard = stats_cache_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cache = load_stats_cache_unlocked();
+    accounts
+        .iter()
+        .filter_map(|account| {
+            cache
+                .entries
+                .get(&account.id)
+                .filter(|entry| entry.available && entry.error.is_none())
+                .cloned()
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,8 +386,18 @@ pub async fn get_account_reset_credits(account_id: String) -> Result<AccountRese
     fetch_reset_credits(&fresh).await.map_err(|e| e.to_string())
 }
 
+/// Return cached usage stats from disk for currently configured accounts without making network calls.
 #[tauri::command]
-pub async fn get_account_usage_stats(account_id: String) -> Result<AccountUsageStats, String> {
+pub async fn get_cached_accounts_usage_stats() -> Result<Vec<AccountUsageStats>, String> {
+    let store = load_accounts().map_err(|e| e.to_string())?;
+    Ok(read_cached_stats_for_accounts(&store.accounts))
+}
+
+#[tauri::command]
+pub async fn get_account_usage_stats(
+    account_id: String,
+    force_refresh: Option<bool>,
+) -> Result<AccountUsageStats, String> {
     let store = load_accounts().map_err(|e| e.to_string())?;
     let account = store
         .accounts
@@ -219,9 +412,97 @@ pub async fn get_account_usage_stats(account_id: String) -> Result<AccountUsageS
         ));
     }
 
-    fetch_profile_usage(account)
+    if !force_refresh.unwrap_or(false) {
+        if let Some(cached) = read_cached_stats_entry(&account_id) {
+            return Ok(cached);
+        }
+    }
+
+    let mut stats = fetch_profile_usage(account)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    if stats.available && stats.error.is_none() {
+        stats.cached_at = Some(Utc::now().to_rfc3339());
+        if let Err(err) = write_cached_stats_entries(std::iter::once(stats.clone()), None) {
+            eprintln!("[StatsCache] Failed to save stats cache: {err}");
+        }
+    }
+
+    Ok(stats)
+}
+
+/// Fetch missing (or all, when `force_refresh` is true) ChatGPT account stats with bounded
+/// concurrency, update `~/.codex-switcher/stats-cache.json`, and return all cached entries.
+#[tauri::command]
+pub async fn refresh_all_accounts_usage_stats(
+    force_refresh: Option<bool>,
+) -> Result<RefreshAllStatsResult, String> {
+    let store = load_accounts().map_err(|e| e.to_string())?;
+    let force = force_refresh.unwrap_or(false);
+    let valid_ids: HashSet<String> = store.accounts.iter().map(|a| a.id.clone()).collect();
+
+    let cached_ids: HashSet<String> = read_cached_stats_for_accounts(&store.accounts)
+        .into_iter()
+        .map(|entry| entry.account_id)
+        .collect();
+
+    let targets: Vec<StoredAccount> = store
+        .accounts
+        .iter()
+        .filter(|account| account.auth_mode == AuthMode::ChatGPT)
+        .filter(|account| force || !cached_ids.contains(&account.id))
+        .cloned()
+        .collect();
+
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_FETCHES));
+    let results: Vec<(String, Result<AccountUsageStats, String>)> = stream::iter(targets)
+        .map(|account| {
+            let semaphore = Arc::clone(&semaphore);
+            async move {
+                let _permit = semaphore.acquire_owned().await.ok();
+                let id = account.id.clone();
+                let fetched = fetch_profile_usage(&account)
+                    .await
+                    .map_err(|err| err.to_string());
+                (id, fetched)
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_STATS_FETCHES)
+        .collect()
+        .await;
+
+    let mut updates = Vec::new();
+    let mut failed_account_ids = Vec::new();
+    let now_rfc3339 = Utc::now().to_rfc3339();
+
+    for (account_id, outcome) in results {
+        match outcome {
+            Ok(mut stats) if stats.available && stats.error.is_none() => {
+                stats.cached_at = Some(now_rfc3339.clone());
+                updates.push(stats);
+            }
+            _ => {
+                failed_account_ids.push(account_id);
+            }
+        }
+    }
+
+    let fetched_count = updates.len();
+    let failed_count = failed_account_ids.len();
+
+    if let Err(err) = write_cached_stats_entries(updates, Some(&valid_ids)) {
+        eprintln!("[StatsCache] Failed to persist refreshed stats cache: {err}");
+    }
+
+    let stats = read_cached_stats_for_accounts(&store.accounts);
+
+    Ok(RefreshAllStatsResult {
+        stats,
+        fetched_count,
+        failed_count,
+        failed_account_ids,
+    })
 }
 
 async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountUsageStats> {
@@ -231,34 +512,23 @@ async fn fetch_profile_usage(account: &StoredAccount) -> anyhow::Result<AccountU
     if response.status() == StatusCode::UNAUTHORIZED {
         let refreshed_account = refresh_chatgpt_tokens(&fresh_account).await?;
         response = send_profile_usage_request(&refreshed_account).await?;
-        return parse_profile_usage_with_reset_credits(&refreshed_account, response).await;
+        return parse_profile_usage_response(&refreshed_account.id, response).await;
     }
 
-    parse_profile_usage_with_reset_credits(&fresh_account, response).await
+    parse_profile_usage_response(&fresh_account.id, response).await
 }
 
 async fn send_profile_usage_request(account: &StoredAccount) -> anyhow::Result<reqwest::Response> {
     let (access_token, chatgpt_account_id) = extract_chatgpt_auth(account)?;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
 
     Ok(client
         .get(CHATGPT_PROFILE_USAGE_URL)
         .headers(build_chatgpt_headers(access_token, chatgpt_account_id)?)
         .send()
         .await?)
-}
-
-async fn parse_profile_usage_with_reset_credits(
-    account: &StoredAccount,
-    response: reqwest::Response,
-) -> anyhow::Result<AccountUsageStats> {
-    let mut stats = parse_profile_usage_response(&account.id, response).await?;
-
-    if stats.available {
-        stats.reset_credits = fetch_reset_credits(account).await.ok();
-    }
-
-    Ok(stats)
 }
 
 async fn parse_profile_usage_response(
@@ -315,6 +585,7 @@ fn map_profile_usage(account_id: &str, payload: ProfileUsageResponse) -> Account
         source: "Codex usage stats via ChatGPT backend".to_string(),
         generated_at: payload.metadata.generated_at,
         stats_as_of: payload.metadata.stats_as_of,
+        cached_at: None,
         summary: AccountUsageSummary {
             lifetime_tokens: stats.lifetime_tokens,
             peak_daily_tokens: stats.peak_daily_tokens,
@@ -414,6 +685,7 @@ fn unavailable_stats(account_id: String, message: &str) -> AccountUsageStats {
         source: "Codex usage stats via ChatGPT backend".to_string(),
         generated_at: None,
         stats_as_of: None,
+        cached_at: None,
         summary: AccountUsageSummary::default(),
         activity: AccountUsageActivity::default(),
         daily: Vec::new(),
@@ -587,5 +859,116 @@ mod tests {
             stats.credits[2].title.as_deref(),
             Some("One free rate limit reset")
         );
+    }
+
+    fn sample_cached_stats(account_id: &str, lifetime_tokens: i64) -> AccountUsageStats {
+        AccountUsageStats {
+            account_id: account_id.to_string(),
+            available: true,
+            source: "Codex usage stats via ChatGPT backend".to_string(),
+            generated_at: Some("2026-06-26T14:56:19Z".to_string()),
+            stats_as_of: Some("2026-06-26".to_string()),
+            cached_at: Some("2026-06-26T15:00:00Z".to_string()),
+            summary: AccountUsageSummary {
+                lifetime_tokens: Some(lifetime_tokens),
+                peak_daily_tokens: Some(lifetime_tokens / 10),
+                longest_task_seconds: Some(3600),
+                current_streak_days: Some(4),
+                longest_streak_days: Some(9),
+            },
+            activity: AccountUsageActivity {
+                total_threads: Some(42),
+                ..AccountUsageActivity::default()
+            },
+            daily: vec![AccountDailyUsage {
+                date: "2026-06-26".to_string(),
+                tokens: 120_000,
+            }],
+            top_invocations: Vec::new(),
+            reset_credits: None,
+            error: None,
+        }
+    }
+
+    fn sample_stored_account(id: &str, name: &str) -> StoredAccount {
+        StoredAccount {
+            id: id.to_string(),
+            name: name.to_string(),
+            email: Some(format!("{name}@example.com")),
+            plan_type: Some("plus".to_string()),
+            subscription_expires_at: None,
+            auth_mode: AuthMode::ChatGPT,
+            auth_data: AuthData::ChatGPT {
+                id_token: "invalid-token".to_string(),
+                access_token: "invalid-token".to_string(),
+                refresh_token: "invalid-refresh".to_string(),
+                account_id: Some(format!("acct-{id}")),
+            },
+            created_at: Utc::now(),
+            last_used_at: None,
+        }
+    }
+
+    #[test]
+    fn stats_cache_persists_retains_valid_and_prunes_deleted_accounts() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let acc1 = sample_cached_stats("acc-1", 1_000_000);
+        let acc2 = sample_cached_stats("acc-2", 2_500_000);
+
+        write_cached_stats_entries([acc1.clone(), acc2.clone()], None).unwrap();
+
+        let loaded = read_cached_stats_entry("acc-1").unwrap();
+        assert_eq!(loaded.summary.lifetime_tokens, Some(1_000_000));
+        assert_eq!(loaded.cached_at.as_deref(), Some("2026-06-26T15:00:00Z"));
+
+        // Unavailable stats must never overwrite a good cached snapshot.
+        let failed = unavailable_stats("acc-1".to_string(), "temporary network failure");
+        write_cached_stats_entries([failed], None).unwrap();
+        let still_good = read_cached_stats_entry("acc-1").unwrap();
+        assert_eq!(still_good.summary.lifetime_tokens, Some(1_000_000));
+
+        // Pruning drops accounts removed from the store.
+        let valid_ids: HashSet<String> = ["acc-1".to_string()].into_iter().collect();
+        write_cached_stats_entries([], Some(&valid_ids)).unwrap();
+        assert!(read_cached_stats_entry("acc-1").is_some());
+        assert!(read_cached_stats_entry("acc-2").is_none());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_commands_serve_disk_cache_without_network_calls() {
+        let _home = crate::auth::test_support::TestHome::new();
+        let store = crate::types::AccountsStore {
+            version: 1,
+            accounts: vec![
+                sample_stored_account("acc-1", "alpha"),
+                sample_stored_account("acc-2", "beta"),
+            ],
+            active_account_id: Some("acc-1".to_string()),
+            masked_account_ids: Vec::new(),
+        };
+        crate::auth::save_accounts(&store).unwrap();
+
+        // Seed cache including a deleted account that should be filtered out.
+        write_cached_stats_entries(
+            [
+                sample_cached_stats("acc-1", 5_000_000),
+                sample_cached_stats("deleted-acc", 9_000_000),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // Reading all cached stats returns only current accounts and never hits network.
+        let cached = get_cached_accounts_usage_stats().await.unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].account_id, "acc-1");
+        assert_eq!(cached[0].summary.lifetime_tokens, Some(5_000_000));
+
+        // Single account fetch with force_refresh = None returns cached entry with zero network calls.
+        let single = get_account_usage_stats("acc-1".to_string(), None)
+            .await
+            .unwrap();
+        assert!(single.available);
+        assert_eq!(single.summary.lifetime_tokens, Some(5_000_000));
     }
 }

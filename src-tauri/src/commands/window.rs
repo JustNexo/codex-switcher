@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::{
     auth::{load_app_settings, save_app_settings},
@@ -103,6 +103,9 @@ pub fn quit_app(app: AppHandle) {
 pub struct DisplaySettings {
     tray_display_mode: TrayDisplayMode,
     dock_display_mode: Option<DockDisplayMode>,
+    auto_restart_desktop_on_switch: bool,
+    auto_switch_on_limit: bool,
+    auto_resume_sessions: bool,
 }
 
 #[tauri::command]
@@ -115,7 +118,55 @@ pub fn get_display_settings() -> Result<DisplaySettings, String> {
         } else {
             None
         },
+        auto_restart_desktop_on_switch: settings.auto_restart_desktop_on_switch,
+        auto_switch_on_limit: settings.auto_switch_on_limit,
+        auto_resume_sessions: settings.auto_resume_sessions,
     })
+}
+
+pub fn update_auto_restart_desktop_on_switch(enabled: bool) -> Result<bool, String> {
+    let mut settings = load_app_settings().map_err(|error| error.to_string())?;
+    settings.auto_restart_desktop_on_switch = enabled;
+    save_app_settings(&settings).map_err(|error| error.to_string())?;
+    Ok(settings.auto_restart_desktop_on_switch)
+}
+
+#[tauri::command]
+pub fn set_auto_restart_desktop_on_switch(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<bool, String> {
+    let updated = update_auto_restart_desktop_on_switch(enabled)?;
+    let _ = app.emit("app-settings-changed", ());
+    Ok(updated)
+}
+
+pub fn update_auto_switch_on_limit(enabled: bool) -> Result<bool, String> {
+    let mut settings = load_app_settings().map_err(|error| error.to_string())?;
+    settings.auto_switch_on_limit = enabled;
+    save_app_settings(&settings).map_err(|error| error.to_string())?;
+    Ok(settings.auto_switch_on_limit)
+}
+
+#[tauri::command]
+pub fn set_auto_switch_on_limit(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let updated = update_auto_switch_on_limit(enabled)?;
+    let _ = app.emit("app-settings-changed", ());
+    Ok(updated)
+}
+
+pub fn update_auto_resume_sessions(enabled: bool) -> Result<bool, String> {
+    let mut settings = load_app_settings().map_err(|error| error.to_string())?;
+    settings.auto_resume_sessions = enabled;
+    save_app_settings(&settings).map_err(|error| error.to_string())?;
+    Ok(settings.auto_resume_sessions)
+}
+
+#[tauri::command]
+pub fn set_auto_resume_sessions(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let updated = update_auto_resume_sessions(enabled)?;
+    let _ = app.emit("app-settings-changed", ());
+    Ok(updated)
 }
 
 #[tauri::command]

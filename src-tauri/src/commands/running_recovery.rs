@@ -10,6 +10,37 @@ pub(super) struct RunningTurn {
     offset: u64,
 }
 
+pub(crate) fn open_rollouts_sync() -> Result<HashSet<PathBuf>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let pids = super::process::recovery_process_targets()?;
+        Ok(collect_linux_open_rollouts(&pids))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(HashSet::new())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_open_rollouts(pids: &[u32]) -> HashSet<PathBuf> {
+    let mut paths = HashSet::new();
+    for &pid in pids {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            if target.extension().is_some_and(|ext| ext == "jsonl") && target.is_file() {
+                paths.insert(target);
+            }
+        }
+    }
+    paths
+}
+
 pub(super) async fn open_rollouts() -> Result<HashSet<PathBuf>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -47,8 +78,14 @@ pub(super) async fn open_rollouts() -> Result<HashSet<PathBuf>, String> {
         }
         Ok(parse_open_rollouts(&inventory))
     }
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(open_rollouts_sync)
+            .await
+            .map_err(|error| error.to_string())?
+    }
     // Other platforms retain quota-error recovery until live ownership is available.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Ok(HashSet::new())
 }
 

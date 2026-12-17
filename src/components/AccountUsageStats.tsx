@@ -3,16 +3,23 @@ import type {
   AccountDailyUsage,
   AccountTopInvocation,
   AccountUsageStats as AccountUsageStatsInfo,
-  UsageInfo,
 } from "../types";
 import { invokeBackend } from "../lib/platform";
+import {
+  formatExactNumber,
+  formatRelativeTimestamp,
+  formatTokens,
+  localDayKey,
+  sumDailyWindow,
+} from "../lib/totalStats";
+import { ChevronDownIcon, RefreshIcon } from "./Icons";
 
 interface AccountUsageStatsProps {
   accountId: string;
   enabled: boolean;
   open: boolean;
-  usage?: UsageInfo;
-  usageLoading?: boolean;
+  cachedStats?: AccountUsageStatsInfo;
+  onStatsLoaded?: (stats: AccountUsageStatsInfo) => void;
 }
 
 function emptyStats(accountId: string, error: string): AccountUsageStatsInfo {
@@ -22,6 +29,7 @@ function emptyStats(accountId: string, error: string): AccountUsageStatsInfo {
     source: "Codex usage stats via ChatGPT backend",
     generated_at: null,
     stats_as_of: null,
+    cached_at: null,
     summary: {
       lifetime_tokens: null,
       peak_daily_tokens: null,
@@ -44,20 +52,6 @@ function emptyStats(accountId: string, error: string): AccountUsageStatsInfo {
   };
 }
 
-function formatTokens(tokens: number | null | undefined): string {
-  if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) return "--";
-  const abs = Math.abs(tokens);
-  if (abs >= 1_000_000_000) return `${(tokens / 1_000_000_000).toFixed(1)}B`;
-  if (abs >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (abs >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return `${tokens}`;
-}
-
-function formatNumber(value: number | null | undefined): string {
-  if (value === null || value === undefined || !Number.isFinite(value)) return "--";
-  return new Intl.NumberFormat().format(value);
-}
-
 function formatPercent(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "--";
   return `${Math.round(value)}%`;
@@ -78,57 +72,14 @@ function formatDateLabel(date: string): string {
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(parsed);
 }
 
-function formatGeneratedAt(value: string | null): string {
-  if (!value) return "";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const diff = Date.now() - date.getTime();
-  if (diff < 60_000) return "just now";
-  if (diff < 60 * 60_000) return `${Math.floor(diff / 60_000)}m ago`;
-  if (diff < 24 * 60 * 60_000) return `${Math.floor(diff / (60 * 60_000))}h ago`;
-  return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date);
-}
-
-function dayKey(offset: number): string {
-  const date = new Date();
-  date.setDate(date.getDate() - offset);
-  const year = date.getFullYear();
-  const month = `${date.getMonth() + 1}`.padStart(2, "0");
-  const day = `${date.getDate()}`.padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function sumDays(daily: AccountDailyUsage[], days: number): number {
-  const keys = new Set(Array.from({ length: days }, (_, index) => dayKey(index)));
-  return daily.reduce((total, day) => (keys.has(day.date) ? total + day.tokens : total), 0);
-}
-
 type ActivityRange = 30 | 90 | 180 | "all";
 
 const ACTIVITY_RANGE_OPTIONS: { value: ActivityRange; label: string }[] = [
   { value: 30, label: "30d" },
-  { value: 90, label: "3 mo" },
-  { value: 180, label: "6 mo" },
+  { value: 90, label: "3m" },
+  { value: 180, label: "6m" },
   { value: "all", label: "All" },
 ];
-
-function activityRangeDays(range: ActivityRange, daily: AccountDailyUsage[]): number {
-  if (range !== "all") return range;
-  return Math.max(30, daily.length);
-}
-
-function activityRangeLabel(range: ActivityRange): string {
-  switch (range) {
-    case 30:
-      return "Last 30 days";
-    case 90:
-      return "Last 3 months";
-    case 180:
-      return "Last 6 months";
-    case "all":
-      return "All reported";
-  }
-}
 
 function recentDailyBars(daily: AccountDailyUsage[], range: ActivityRange): AccountDailyUsage[] {
   if (range === "all") {
@@ -137,92 +88,80 @@ function recentDailyBars(daily: AccountDailyUsage[], range: ActivityRange): Acco
 
   const byDate = new Map(daily.map((day) => [day.date, day.tokens]));
   return Array.from({ length: range }, (_, index) => {
-    const date = dayKey(range - index - 1);
+    const date = localDayKey(range - index - 1);
     return { date, tokens: byDate.get(date) ?? 0 };
   });
-}
-
-function StatTile({ label, value, sub }: { label: string; value: string; sub?: string }) {
-  return (
-    <div className="min-w-0 rounded-lg border border-gray-200 bg-gray-50 px-3 py-2 dark:border-gray-800 dark:bg-gray-950/50">
-      <div className="truncate text-[11px] font-medium text-gray-500 dark:text-gray-400">
-        {label}
-      </div>
-      <div className="mt-1 truncate text-sm font-semibold text-gray-900 dark:text-gray-100">
-        {value}
-      </div>
-      {sub && (
-        <div className="mt-0.5 truncate text-[11px] text-gray-500 dark:text-gray-400">
-          {sub}
-        </div>
-      )}
-    </div>
-  );
 }
 
 function TokenActivity({ daily }: { daily: AccountDailyUsage[] }) {
   const [range, setRange] = useState<ActivityRange>(30);
   const [hoveredDate, setHoveredDate] = useState<string | null>(null);
   const bars = useMemo(() => recentDailyBars(daily, range), [daily, range]);
-  const rangeDays = activityRangeDays(range, daily);
   const maxTokens = Math.max(1, ...bars.map((day) => day.tokens));
+  const hoveredBar = hoveredDate ? bars.find((bar) => bar.date === hoveredDate) ?? null : null;
 
   if (bars.length === 0 || !bars.some((day) => day.tokens > 0)) {
     return (
-      <div className="flex h-14 items-center justify-center rounded-lg border border-dashed border-gray-200 text-[11px] text-gray-400 dark:border-gray-800 dark:text-gray-500">
-        Daily activity unavailable
+      <div className="py-3 text-xs text-zinc-400 dark:text-zinc-500">
+        No daily token activity yet
       </div>
     );
   }
 
   return (
-    <div className="rounded-lg border border-gray-200 bg-white px-3 pb-3 pt-2 dark:border-gray-800 dark:bg-gray-950/40">
-      <div className="mb-2 flex items-center justify-between text-[11px]">
-        <span className="font-medium text-gray-600 dark:text-gray-300">Token activity</span>
-        <div className="flex items-center gap-2">
-          <span className="text-gray-400 dark:text-gray-500">{activityRangeLabel(range)}</span>
-          <select
-            value={range}
-            onChange={(event) => {
-              const value = event.target.value;
-              setRange(value === "all" ? "all" : (Number(value) as ActivityRange));
-            }}
-            className="h-6 rounded-md border border-gray-200 bg-gray-50 px-1.5 text-[11px] text-gray-600 outline-none dark:border-gray-800 dark:bg-gray-900 dark:text-gray-300"
-            aria-label="Token activity range"
-          >
-            {ACTIVITY_RANGE_OPTIONS.map((option) => (
-              <option key={option.label} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
+    <div className="pt-1">
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+        <div className="flex min-w-0 items-baseline gap-2">
+          <span className="font-medium text-zinc-700 dark:text-zinc-300">Daily tokens</span>
+          {hoveredBar && (
+            <span className="truncate text-zinc-500 dark:text-zinc-400 tabular-nums">
+              {formatDateLabel(hoveredBar.date)}: {formatTokens(hoveredBar.tokens)}
+            </span>
+          )}
+        </div>
+        <div
+          role="group"
+          aria-label="Account daily tokens range"
+          className="inline-flex items-center rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800"
+        >
+          {ACTIVITY_RANGE_OPTIONS.map((option) => (
+            <button
+              key={option.label}
+              type="button"
+              onClick={() => setRange(option.value)}
+              className={`h-6 rounded-md px-2 text-[11px] font-medium transition-colors duration-150 ${
+                range === option.value
+                  ? "bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100"
+                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
         </div>
       </div>
       <div
-        className="relative grid h-14 grid-flow-col auto-cols-fr items-end gap-px sm:gap-1"
+        className="grid h-14 grid-flow-col auto-cols-fr items-end gap-px border-b border-zinc-200 pb-px sm:gap-1 dark:border-zinc-800"
         onMouseLeave={() => setHoveredDate(null)}
       >
         {bars.map((day) => {
-          const height = day.tokens > 0 ? Math.max(8, Math.round((day.tokens / maxTokens) * 52)) : 3;
+          const height = day.tokens > 0 ? Math.max(4, Math.round((day.tokens / maxTokens) * 52)) : 2;
           const isEmpty = day.tokens === 0;
-          const maxWidth = rangeDays > 90 ? "max-w-1.5" : rangeDays > 45 ? "max-w-2" : "max-w-3";
           const isHovered = hoveredDate === day.date;
+          const maxWidth = bars.length > 90 ? "max-w-1.5" : bars.length > 45 ? "max-w-2" : "max-w-3";
           return (
             <div
               key={day.date}
-              className="relative flex h-14 items-end justify-center"
+              className="flex h-14 items-end justify-center"
               onMouseEnter={() => setHoveredDate(day.date)}
             >
-              {isHovered && (
-                <div className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-2 min-w-max -translate-x-1/2 rounded-md bg-gray-950 px-2 py-1 text-[11px] text-white shadow-lg dark:bg-gray-100 dark:text-gray-950">
-                  {formatDateLabel(day.date)} · {formatTokens(day.tokens)}
-                </div>
-              )}
               <div
-                className={`w-full ${maxWidth} rounded-t transition-colors ${
+                className={`w-full ${maxWidth} rounded-t-xs transition-colors duration-150 ${
                   isEmpty
-                    ? "bg-gray-200 dark:bg-gray-800"
-                    : "bg-blue-500 hover:bg-blue-400"
+                    ? "bg-zinc-200/70 dark:bg-zinc-800"
+                    : isHovered
+                      ? "bg-emerald-500 dark:bg-emerald-400"
+                      : "bg-zinc-700 dark:bg-zinc-300"
                 }`}
                 style={{ height }}
               />
@@ -256,63 +195,74 @@ function DetailPanel({
     <details
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
-      className="rounded-lg border border-gray-200 bg-gray-50 transition-colors dark:border-gray-800 dark:bg-gray-950/50"
+      className="border-t border-zinc-100 pt-2.5 dark:border-zinc-800"
     >
-      <summary className="flex cursor-pointer list-none items-center justify-between rounded-lg px-3 py-2 text-[12px] font-semibold text-gray-700 transition-colors hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-900">
-        More usage details
-        <span className="flex h-6 w-6 items-center justify-center rounded-md bg-white text-gray-500 transition-colors dark:bg-gray-900 dark:text-gray-400">
-          <svg
-            className={`h-3.5 w-3.5 transition-transform ${open ? "rotate-180" : ""}`}
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            aria-hidden="true"
-          >
-            <path
-              fillRule="evenodd"
-              d="M5.23 7.21a.75.75 0 011.06.02L10 11.17l3.71-3.94a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
-              clipRule="evenodd"
-            />
-          </svg>
-        </span>
+      <summary className="flex list-none items-center justify-between text-xs font-medium text-zinc-600 transition-colors duration-150 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100">
+        <span>More details</span>
+        <ChevronDownIcon
+          className={`h-4 w-4 transition-transform duration-150 ${open ? "rotate-180" : ""}`}
+        />
       </summary>
-      <div className="grid gap-3 border-t border-gray-200 p-3 dark:border-gray-800 sm:grid-cols-2">
-        <div className="grid grid-cols-3 gap-2 sm:col-span-2">
-          <StatTile label="Last 30 days" value={formatTokens(thirtyDayTokens)} sub="reported" />
-          <StatTile label="Longest task" value={formatDuration(summary.longest_task_seconds)} />
-          <StatTile label="Longest streak" value={`${formatNumber(summary.longest_streak_days)} days`} />
-        </div>
+      <div className="mt-3 grid gap-4 sm:grid-cols-2">
+        <dl className="grid grid-cols-3 gap-3 sm:col-span-2">
+          <div>
+            <dt className="text-xs text-zinc-500 dark:text-zinc-400">30 days</dt>
+            <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+              {formatTokens(thirtyDayTokens)}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-zinc-500 dark:text-zinc-400">Longest task</dt>
+            <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+              {formatDuration(summary.longest_task_seconds)}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-zinc-500 dark:text-zinc-400">Longest streak</dt>
+            <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+              {summary.longest_streak_days !== null
+                ? `${formatExactNumber(summary.longest_streak_days)}d`
+                : "--"}
+            </dd>
+          </div>
+        </dl>
 
         {hasActivity && (
           <div className="space-y-1.5">
-            <div className="mb-1 text-[11px] font-semibold text-gray-600 dark:text-gray-300">
-              Activity insights
-            </div>
-            <div className="flex justify-between gap-2 text-[11px]">
-              <span className="text-gray-500 dark:text-gray-400">Fast mode</span>
-              <span className="text-gray-800 dark:text-gray-100">{formatPercent(activity.fast_mode_percent)}</span>
-            </div>
-            <div className="flex justify-between gap-2 text-[11px]">
-              <span className="text-gray-500 dark:text-gray-400">Reasoning</span>
-              <span className="text-gray-800 dark:text-gray-100">
-                {activity.reasoning_effort ?? "--"}
-                {activity.reasoning_effort_percent !== null && ` · ${formatPercent(activity.reasoning_effort_percent)}`}
+            <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">Activity</div>
+            <div className="flex justify-between gap-2 text-xs">
+              <span className="text-zinc-500 dark:text-zinc-400">Fast mode</span>
+              <span className="text-zinc-800 dark:text-zinc-100 tabular-nums">
+                {formatPercent(activity.fast_mode_percent)}
               </span>
             </div>
-            <div className="flex justify-between gap-2 text-[11px]">
-              <span className="text-gray-500 dark:text-gray-400">Skills explored</span>
-              <span className="text-gray-800 dark:text-gray-100">{formatNumber(activity.skills_explored)}</span>
+            <div className="flex justify-between gap-2 text-xs">
+              <span className="text-zinc-500 dark:text-zinc-400">Reasoning</span>
+              <span className="text-zinc-800 dark:text-zinc-100 tabular-nums">
+                {activity.reasoning_effort ?? "--"}
+                {activity.reasoning_effort_percent !== null &&
+                  ` (${formatPercent(activity.reasoning_effort_percent)})`}
+              </span>
             </div>
-            <div className="flex justify-between gap-2 text-[11px]">
-              <span className="text-gray-500 dark:text-gray-400">Total threads</span>
-              <span className="text-gray-800 dark:text-gray-100">{formatNumber(activity.total_threads)}</span>
+            <div className="flex justify-between gap-2 text-xs">
+              <span className="text-zinc-500 dark:text-zinc-400">Skills used</span>
+              <span className="text-zinc-800 dark:text-zinc-100 tabular-nums">
+                {formatExactNumber(activity.skills_explored)}
+              </span>
+            </div>
+            <div className="flex justify-between gap-2 text-xs">
+              <span className="text-zinc-500 dark:text-zinc-400">Threads</span>
+              <span className="text-zinc-800 dark:text-zinc-100 tabular-nums">
+                {formatExactNumber(activity.total_threads)}
+              </span>
             </div>
           </div>
         )}
 
         {topInvocations.length > 0 && (
           <div className="space-y-1.5">
-            <div className="mb-1 text-[11px] font-semibold text-gray-600 dark:text-gray-300">
-              Most used plugins
+            <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
+              Top plugins and skills
             </div>
             {topInvocations.slice(0, 5).map((invocation) => (
               <InvocationRow
@@ -330,12 +280,13 @@ function DetailPanel({
 function InvocationRow({ invocation }: { invocation: AccountTopInvocation }) {
   const prefix = invocation.kind === "plugin" ? "@" : "$";
   return (
-    <div className="flex items-center justify-between gap-2 text-[11px]">
-      <span className="min-w-0 truncate text-gray-700 dark:text-gray-200">
-        {prefix}{invocation.display_name}
+    <div className="flex items-center justify-between gap-2 text-xs">
+      <span className="min-w-0 truncate text-zinc-700 dark:text-zinc-200">
+        {prefix}
+        {invocation.display_name}
       </span>
-      <span className="shrink-0 text-gray-500 dark:text-gray-400">
-        {formatNumber(invocation.usage_count)} runs
+      <span className="shrink-0 text-zinc-500 dark:text-zinc-400 tabular-nums">
+        {formatExactNumber(invocation.usage_count)}
       </span>
     </div>
   );
@@ -345,122 +296,170 @@ export function AccountUsageStats({
   accountId,
   enabled,
   open,
-  usage,
-  usageLoading = false,
+  cachedStats,
+  onStatsLoaded,
 }: AccountUsageStatsProps) {
-  const [stats, setStats] = useState<AccountUsageStatsInfo | null>(null);
+  const [localStats, setLocalStats] = useState<AccountUsageStatsInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const requestSeq = useRef(0);
-  const backgroundInFlight = useRef(false);
-  const lastObservedUsage = useRef<UsageInfo | undefined>(usage);
+  const autoLoadedAccountRef = useRef<string | null>(null);
 
-  const loadStats = useCallback(async (background = false) => {
-    if (background && backgroundInFlight.current) return;
-    const requestId = ++requestSeq.current;
+  const loadStats = useCallback(
+    async (forceRefresh = false) => {
+      const requestId = ++requestSeq.current;
 
-    if (!enabled) {
-      if (background) return;
-      const next = emptyStats(accountId, "Usage stats are available for ChatGPT accounts only.");
-      setStats(next);
-      setLoading(false);
-      return;
-    }
-
-    if (background) {
-      backgroundInFlight.current = true;
-    } else {
-      setLoading(true);
-    }
-    try {
-      const next = await invokeBackend<AccountUsageStatsInfo>("get_account_usage_stats", {
-        accountId,
-      });
-      if (requestId !== requestSeq.current) return;
-      if (background && (!next.available || next.error)) return;
-      setStats(next);
-    } catch (err) {
-      if (background || requestId !== requestSeq.current) return;
-      const next = emptyStats(accountId, err instanceof Error ? err.message : String(err));
-      setStats(next);
-    } finally {
-      if (background) {
-        backgroundInFlight.current = false;
-      } else if (requestId === requestSeq.current) {
+      if (!enabled) {
+        setLocalStats(emptyStats(accountId, "Usage stats are available for ChatGPT accounts only."));
         setLoading(false);
+        return;
       }
-    }
-  }, [accountId, enabled]);
+
+      setLoading(true);
+      try {
+        const next = await invokeBackend<AccountUsageStatsInfo>("get_account_usage_stats", {
+          accountId,
+          forceRefresh,
+        });
+        if (requestId !== requestSeq.current) return;
+        setLocalStats(next);
+        if (next.available && !next.error) {
+          onStatsLoaded?.(next);
+        }
+      } catch (err) {
+        if (requestId !== requestSeq.current) return;
+        setLocalStats(emptyStats(accountId, err instanceof Error ? err.message : String(err)));
+      } finally {
+        if (requestId === requestSeq.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [accountId, enabled, onStatsLoaded],
+  );
 
   useEffect(() => {
     requestSeq.current += 1;
-    setStats(null);
+    autoLoadedAccountRef.current = null;
+    setLocalStats(null);
     setLoading(false);
   }, [accountId]);
 
-  useEffect(() => {
-    const usageChanged = usage !== lastObservedUsage.current;
-    lastObservedUsage.current = usage;
-    if (!usageChanged || !enabled || !open || usageLoading || !usage || usage.error) return;
-    void loadStats(true);
-  }, [enabled, loadStats, open, usage, usageLoading]);
+  const effectiveStats =
+    localStats?.account_id === accountId
+      ? localStats
+      : cachedStats?.account_id === accountId
+        ? cachedStats
+        : null;
 
-  const currentStats = stats?.account_id === accountId ? stats : null;
-  const generatedAt = currentStats ? formatGeneratedAt(currentStats.generated_at) : "";
-  const todayTokens = currentStats ? sumDays(currentStats.daily, 1) : null;
-  const sevenDayTokens = currentStats ? sumDays(currentStats.daily, 7) : null;
-  const thirtyDayTokens = currentStats ? sumDays(currentStats.daily, 30) : null;
+  // When opened with no cached stats yet, load once (reads disk cache first, fetches live only on miss).
+  useEffect(() => {
+    if (!open || !enabled) return;
+    if (effectiveStats?.available) return;
+    if (autoLoadedAccountRef.current === accountId) return;
+    autoLoadedAccountRef.current = accountId;
+    void loadStats(false);
+  }, [accountId, effectiveStats?.available, enabled, loadStats, open]);
 
   if (!open) return null;
 
-  return (
-    <div className="mt-4 border-t border-gray-200 pt-3 dark:border-gray-800">
-      <div>
-        <div className="mb-3 flex items-center justify-between gap-3">
-          <p className="truncate text-[11px] text-gray-500 dark:text-gray-400">
-            {currentStats?.stats_as_of ? `Stats as of ${currentStats.stats_as_of}` : currentStats?.source ?? "ChatGPT backend"}
-            {generatedAt && ` · updated ${generatedAt}`}
-          </p>
-          <button
-            onClick={() => void loadStats()}
-            disabled={loading || !enabled}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gray-100 text-gray-600 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-300 dark:hover:bg-gray-700"
-            title="Refresh usage stats"
-          >
-            <span className={loading ? "inline-block animate-spin" : ""}>↻</span>
-          </button>
-        </div>
+  const freshnessLabel = effectiveStats?.cached_at
+    ? `Cached ${formatRelativeTimestamp(effectiveStats.cached_at)}`
+    : effectiveStats?.generated_at
+      ? `Updated ${formatRelativeTimestamp(effectiveStats.generated_at)}`
+      : effectiveStats?.stats_as_of
+        ? `As of ${effectiveStats.stats_as_of}`
+        : "Token usage";
 
-        {loading && !currentStats ? (
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-            {[0, 1, 2, 3, 4].map((item) => (
-              <div key={item} className="h-16 animate-pulse rounded-lg bg-gray-100 dark:bg-gray-800" />
-            ))}
-          </div>
-        ) : currentStats?.available ? (
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-              <StatTile label="Lifetime" value={formatTokens(currentStats.summary.lifetime_tokens)} sub="tokens" />
-              <StatTile label="Today" value={formatTokens(todayTokens)} sub="reported" />
-              <StatTile label="Last 7 days" value={formatTokens(sevenDayTokens)} sub="reported" />
-              <StatTile label="Current streak" value={`${formatNumber(currentStats.summary.current_streak_days)} days`} />
-              <StatTile label="Peak day" value={formatTokens(currentStats.summary.peak_daily_tokens)} sub="tokens" />
+  const todayTokens = effectiveStats ? sumDailyWindow(effectiveStats.daily, 1) : null;
+  const sevenDayTokens = effectiveStats ? sumDailyWindow(effectiveStats.daily, 7) : null;
+  const thirtyDayTokens = effectiveStats ? sumDailyWindow(effectiveStats.daily, 30) : null;
+
+  return (
+    <div className="mt-4 border-t border-zinc-100 pt-4 dark:border-zinc-800">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <span className="truncate text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+          {freshnessLabel}
+        </span>
+        <button
+          type="button"
+          onClick={() => void loadStats(true)}
+          disabled={loading || !enabled}
+          aria-label="Refresh account token stats"
+          title="Refresh account token stats"
+          className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-600 transition-colors duration-150 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+        >
+          <RefreshIcon className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          <span>{loading ? "Refreshing..." : "Refresh"}</span>
+        </button>
+      </div>
+
+      {loading && !effectiveStats ? (
+        <div className="flex items-center gap-4 py-2">
+          <div className="h-7 w-24 animate-pulse rounded-md bg-zinc-100 dark:bg-zinc-800" />
+          <div className="h-5 w-40 animate-pulse rounded-md bg-zinc-100 dark:bg-zinc-800" />
+        </div>
+      ) : effectiveStats?.available ? (
+        <div className="space-y-4">
+          {/* Hero lifetime figure + subordinate secondary figures (U23) */}
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div>
+              <div className="text-xs text-zinc-500 dark:text-zinc-400">Lifetime</div>
+              <div
+                className="mt-0.5 text-2xl font-semibold tracking-tight text-zinc-950 dark:text-zinc-50 tabular-nums"
+                title={
+                  effectiveStats.summary.lifetime_tokens !== null
+                    ? `${formatExactNumber(effectiveStats.summary.lifetime_tokens)} tokens`
+                    : undefined
+                }
+              >
+                {formatTokens(effectiveStats.summary.lifetime_tokens)}
+              </div>
             </div>
 
-            <TokenActivity daily={currentStats.daily} />
+            <dl className="flex flex-wrap items-end gap-x-5 gap-y-2">
+              <div>
+                <dt className="text-xs text-zinc-500 dark:text-zinc-400">Today</dt>
+                <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+                  {formatTokens(todayTokens)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-zinc-500 dark:text-zinc-400">7 days</dt>
+                <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+                  {formatTokens(sevenDayTokens)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-xs text-zinc-500 dark:text-zinc-400">Peak day</dt>
+                <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+                  {formatTokens(effectiveStats.summary.peak_daily_tokens)}
+                </dd>
+              </div>
+              {effectiveStats.summary.current_streak_days !== null && (
+                <div>
+                  <dt className="text-xs text-zinc-500 dark:text-zinc-400">Streak</dt>
+                  <dd className="mt-0.5 text-sm font-semibold text-zinc-900 dark:text-zinc-100 tabular-nums">
+                    {formatExactNumber(effectiveStats.summary.current_streak_days)}d
+                  </dd>
+                </div>
+              )}
+            </dl>
+          </div>
 
-            <DetailPanel
-              activity={currentStats.activity}
-              thirtyDayTokens={thirtyDayTokens}
-              summary={currentStats.summary}
-              topInvocations={currentStats.top_invocations}
-            />
-          </div>
-        ) : (
-          <div className="rounded-lg border border-dashed border-gray-200 px-3 py-3 text-xs text-gray-500 dark:border-gray-800 dark:text-gray-400">
-            {currentStats?.error ?? "Usage stats unavailable."}
-          </div>
-        )}
-      </div>
+          <TokenActivity daily={effectiveStats.daily} />
+
+          <DetailPanel
+            activity={effectiveStats.activity}
+            thirtyDayTokens={thirtyDayTokens}
+            summary={effectiveStats.summary}
+            topInvocations={effectiveStats.top_invocations}
+          />
+        </div>
+      ) : (
+        <div className="rounded-lg border border-dashed border-zinc-200 px-3 py-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+          {effectiveStats?.error ?? "Usage stats unavailable."}
+        </div>
+      )}
     </div>
   );
 }

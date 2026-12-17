@@ -393,17 +393,26 @@ fn handle_menu_event(app: &AppHandle, event: tauri::menu::MenuEvent) {
                     return;
                 }
 
-                if let Err(error) = switch_account_by_id(&account_id).await {
-                    eprintln!("Failed to switch account from tray: {error}");
-                    refresh_menu(&app);
-                    if is_codex_running_switch_block(&error) {
-                        show_main_window(&app);
-                        let _ = app.emit(
-                            SWITCH_ACCOUNT_BLOCKED_EVENT,
-                            SwitchAccountBlockedPayload { account_id, error },
-                        );
+                match switch_account_by_id(&account_id).await {
+                    Err(error) => {
+                        eprintln!("Failed to switch account from tray: {error}");
+                        refresh_menu(&app);
+                        if is_codex_running_switch_block(&error) {
+                            show_main_window(&app);
+                            let _ = app.emit(
+                                SWITCH_ACCOUNT_BLOCKED_EVENT,
+                                SwitchAccountBlockedPayload { account_id, error },
+                            );
+                        }
+                        return;
                     }
-                    return;
+                    Ok(outcome) => {
+                        if let Some(reopen_error) = outcome.desktop_reopen_error {
+                            eprintln!(
+                                "Switched account from tray, but failed to reopen Codex desktop: {reopen_error}"
+                            );
+                        }
+                    }
                 }
 
                 refresh_menu(&app);

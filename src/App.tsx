@@ -7,8 +7,34 @@ import { SettingsModal } from "./components/SettingsModal";
 import { finishForceClose, type DesktopReopenPreference } from "./lib/desktopReopen";
 import type { CodexClosePreference } from "./lib/codexClosePreference";
 import { useForceCloseCodexProcesses } from "./hooks/useForceCloseCodexProcesses";
-import { AccountCard, AddAccountModal, UpdateChecker, WindowResizeBorders } from "./components";
-import type { AccountWithUsage, CodexProcessInfo, DockDisplayMode, UsageInfo } from "./types";
+import {
+  AccountCard,
+  AddAccountModal,
+  TotalUsageStats,
+  UpdateChecker,
+  WindowResizeBorders,
+} from "./components";
+import {
+  BoltIcon,
+  CheckIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  EyeIcon,
+  EyeOffIcon,
+  MoonIcon,
+  MoreVerticalIcon,
+  RefreshIcon,
+  SearchIcon,
+  SunIcon,
+} from "./components/Icons";
+import type {
+  AccountUsageStats,
+  AccountWithUsage,
+  CodexProcessInfo,
+  DockDisplayMode,
+  RefreshAllStatsResult,
+  UsageInfo,
+} from "./types";
 import {
   exportFullBackupFile,
   importFullBackupFile,
@@ -55,6 +81,22 @@ const CLOSE_BEHAVIOR_REQUESTED_EVENT = "close-behavior-requested";
 interface SwitchAccountBlockedPayload {
   accountId?: string;
   error?: string;
+}
+const AUTO_SWITCH_STATUS_EVENT = "auto-switch-status";
+const AUTO_SWITCH_RECOVERY_STARTED_EVENT = "auto-switch-recovery-started";
+const AUTO_SWITCH_RECOVERY_PROGRESS_EVENT = "auto-switch-recovery-progress";
+const AUTO_SWITCH_RECOVERY_COMPLETE_EVENT = "auto-switch-recovery-complete";
+const AUTO_SWITCH_RECOVERY_ERROR_EVENT = "auto-switch-recovery-error";
+interface AutoSwitchStatusPayload {
+  kind: "switching" | "switched" | "no_quota" | "error";
+  message: string;
+  accountName?: string;
+}
+interface RecoveryStartedPayload {
+  total: number;
+}
+interface RecoveryErrorPayload {
+  message: string;
 }
 interface CloseBehaviorRequestedPayload {
   requestId?: number;
@@ -266,8 +308,110 @@ function App() {
   const [autoResumeSessions, setAutoResumeSessions] = useState(() => readAutoResumeSessions());
   const [recoveryState, setRecoveryState] = useState<RecoveryState | null>(null);
   const [isCompletingForceClose, setIsCompletingForceClose] = useState(false);
+  const [statsByAccountId, setStatsByAccountId] = useState<Record<string, AccountUsageStats>>({});
+  const [statsCacheLoading, setStatsCacheLoading] = useState(true);
+  const [statsRefreshing, setStatsRefreshing] = useState(false);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [statsStatusNote, setStatsStatusNote] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const forceCloseInFlightRef = useRef(false);
+
+  const loadCachedStats = useCallback(async () => {
+    try {
+      setStatsCacheLoading(true);
+      const cachedList = await invokeBackend<AccountUsageStats[]>(
+        "get_cached_accounts_usage_stats"
+      );
+      setStatsByAccountId(
+        Object.fromEntries(cachedList.map((entry) => [entry.account_id, entry]))
+      );
+      setStatsError(null);
+    } catch (err) {
+      console.error("Failed to read cached token stats:", err);
+      setStatsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStatsCacheLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCachedStats();
+  }, [loadCachedStats]);
+
+  // Prune removed accounts from in-memory stats map without hitting the backend.
+  useEffect(() => {
+    const validIds = new Set(accounts.map((account) => account.id));
+    setStatsByAccountId((prev) => {
+      const entries = Object.entries(prev);
+      if (entries.every(([id]) => validIds.has(id))) return prev;
+      return Object.fromEntries(entries.filter(([id]) => validIds.has(id)));
+    });
+  }, [accounts]);
+
+  const handleAccountStatsLoaded = useCallback((stats: AccountUsageStats) => {
+    if (!stats.available || stats.error) return;
+    setStatsByAccountId((prev) => ({
+      ...prev,
+      [stats.account_id]: stats,
+    }));
+  }, []);
+
+  const runStatsRefresh = useCallback(async (forceRefresh: boolean) => {
+    setStatsRefreshing(true);
+    setStatsError(null);
+    setStatsStatusNote(null);
+    try {
+      const result = await invokeBackend<RefreshAllStatsResult>(
+        "refresh_all_accounts_usage_stats",
+        { forceRefresh }
+      );
+      setStatsByAccountId(
+        Object.fromEntries(result.stats.map((entry) => [entry.account_id, entry]))
+      );
+      if (result.failed_count > 0) {
+        setStatsStatusNote(
+          `${result.failed_count} ${
+            result.failed_count === 1 ? "account" : "accounts"
+          } could not be updated. Previous cached data was kept.`
+        );
+      }
+    } catch (err) {
+      setStatsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStatsRefreshing(false);
+    }
+  }, []);
+
+  const handleSyncMissingStats = useCallback(
+    () => runStatsRefresh(false),
+    [runStatsRefresh]
+  );
+
+  const handleRefreshAllStats = useCallback(
+    () => runStatsRefresh(true),
+    [runStatsRefresh]
+  );
+
+  const handleFetchSingleAccountStats = useCallback(
+    async (accountId: string) => {
+      setStatsError(null);
+      setStatsStatusNote(null);
+      try {
+        const next = await invokeBackend<AccountUsageStats>("get_account_usage_stats", {
+          accountId,
+          forceRefresh: false,
+        });
+        if (next.available && !next.error) {
+          handleAccountStatsLoaded(next);
+        } else if (next.error) {
+          setStatsError(next.error);
+        }
+      } catch (err) {
+        setStatsError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [handleAccountStatsLoaded]
+  );
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -462,6 +606,8 @@ function App() {
           prev.can_switch === info.can_switch &&
           prev.count === info.count &&
           prev.background_count === info.background_count &&
+          prev.desktop_count === info.desktop_count &&
+          prev.can_auto_restart_desktop === info.can_auto_restart_desktop &&
           prev.pids.length === info.pids.length &&
           prev.pids.every((pid, index) => pid === info.pids[index])
         ) {
@@ -584,6 +730,7 @@ function App() {
   }, []);
 
   const handleSwitch = async (accountId: string) => {
+    let preparedRecoveryCount = 0;
     try {
       setSwitchingId(accountId);
       const latestProcessInfo = await checkProcesses();
@@ -591,24 +738,76 @@ function App() {
         showWarmupToast("Could not check running Codex processes. Try again.", true);
         return;
       }
-      if (!latestProcessInfo.can_switch) {
+      const willAutoRestartDesktop =
+        !latestProcessInfo.can_switch && latestProcessInfo.can_auto_restart_desktop === true;
+      if (!latestProcessInfo.can_switch && !willAutoRestartDesktop) {
         setPendingSwitchAccountId(accountId);
         setForceCloseConfirmOpen(true);
         return;
       }
 
-      await switchAccount(accountId);
+      if (willAutoRestartDesktop && autoResumeSessions && isTauriRuntime()) {
+        preparedRecoveryCount = await invokeBackend<number>("prepare_codex_session_recovery");
+      }
+
+      const switchResult = await switchAccount(accountId);
+      if (switchResult?.desktop_reopen_error) {
+        if (preparedRecoveryCount > 0) {
+          await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+        }
+        showWarmupToast(
+          `Account switched, but reopening Codex desktop failed: ${switchResult.desktop_reopen_error}`,
+          true
+        );
+      } else if (switchResult?.desktop_restarted) {
+        showWarmupToast("Account switched. Codex desktop restarted.");
+        if (preparedRecoveryCount > 0) {
+          setRecoveryState({
+            status: "running",
+            progress: { completed: 0, total: preparedRecoveryCount, current_session_id: null },
+          });
+          let acceptingProgress = true;
+          try {
+            const { Channel } = await import("@tauri-apps/api/core");
+            const onProgress = new Channel<RecoveryProgress>((progress) => {
+              if (acceptingProgress) setRecoveryState({ status: "running", progress });
+            });
+            const report = await invokeBackend<RecoveryReport>("resume_codex_session_recovery", {
+              onProgress,
+            });
+            acceptingProgress = false;
+            setRecoveryState({ status: "complete", report });
+          } catch (err) {
+            acceptingProgress = false;
+            setRecoveryState({
+              status: "error",
+              message: `Account switched, but auto-resume failed: ${formatWarmupError(err)}`,
+            });
+          }
+        }
+      } else if (preparedRecoveryCount > 0) {
+        await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+      }
     } catch (err) {
+      if (preparedRecoveryCount > 0) {
+        await invokeBackend("cancel_codex_session_recovery").catch(() => undefined);
+      }
       console.error("Failed to switch account:", err);
+      const errorMessage = formatWarmupError(err);
       const latestProcessInfo = await checkProcesses();
-      if (latestProcessInfo && !latestProcessInfo.can_switch) {
+      if (
+        errorMessage.startsWith("Cannot switch accounts while") &&
+        latestProcessInfo &&
+        !latestProcessInfo.can_switch
+      ) {
         setPendingSwitchAccountId(accountId);
         setForceCloseConfirmOpen(true);
       } else {
-        showWarmupToast(`Switch failed: ${formatWarmupError(err)}`, true);
+        showWarmupToast(`Switch failed: ${errorMessage}`, true);
       }
     } finally {
       setSwitchingId(null);
+      void checkProcesses();
     }
   };
 
@@ -709,6 +908,25 @@ function App() {
     let unlisten: (() => void) | undefined;
     let unlistenAutoWarmup: (() => void) | undefined;
     let unlistenCloseBehavior: (() => void) | undefined;
+    let unlistenAutoSwitchStatus: (() => void) | undefined;
+    let unlistenRecoveryStarted: (() => void) | undefined;
+    let unlistenRecoveryProgress: (() => void) | undefined;
+    let unlistenRecoveryComplete: (() => void) | undefined;
+    let unlistenRecoveryError: (() => void) | undefined;
+    let disposed = false;
+
+    void invokeBackend<{ auto_resume_sessions?: boolean }>("get_display_settings")
+      .then((settings) => {
+        if (!disposed && typeof settings.auto_resume_sessions === "boolean") {
+          setAutoResumeSessions(settings.auto_resume_sessions);
+          try {
+            writeAutoResumeSessions(settings.auto_resume_sessions);
+          } catch {
+            // Ignore localStorage failures; backend settings remain authoritative.
+          }
+        }
+      })
+      .catch(() => {});
 
     void (async () => {
       if (!isTauriRuntime()) return;
@@ -766,12 +984,64 @@ function App() {
           setCloseBehaviorPromptOpen(true);
         }
       );
+      unlistenAutoSwitchStatus = await listen<AutoSwitchStatusPayload>(
+        AUTO_SWITCH_STATUS_EVENT,
+        ({ payload }) => {
+          if (!payload?.message) return;
+          showWarmupToast(
+            payload.message,
+            payload.kind === "error" || payload.kind === "no_quota"
+          );
+          if (payload.kind === "switched" || payload.kind === "error") {
+            void checkProcesses();
+          }
+        }
+      );
+      unlistenRecoveryStarted = await listen<RecoveryStartedPayload>(
+        AUTO_SWITCH_RECOVERY_STARTED_EVENT,
+        ({ payload }) => {
+          setRecoveryState({
+            status: "running",
+            progress: { completed: 0, total: payload?.total ?? 0, current_session_id: null },
+          });
+        }
+      );
+      unlistenRecoveryProgress = await listen<RecoveryProgress>(
+        AUTO_SWITCH_RECOVERY_PROGRESS_EVENT,
+        ({ payload }) => {
+          if (payload) {
+            setRecoveryState({ status: "running", progress: payload });
+          }
+        }
+      );
+      unlistenRecoveryComplete = await listen<RecoveryReport>(
+        AUTO_SWITCH_RECOVERY_COMPLETE_EVENT,
+        ({ payload }) => {
+          if (payload) {
+            setRecoveryState({ status: "complete", report: payload });
+          }
+        }
+      );
+      unlistenRecoveryError = await listen<RecoveryErrorPayload>(
+        AUTO_SWITCH_RECOVERY_ERROR_EVENT,
+        ({ payload }) => {
+          if (payload?.message) {
+            setRecoveryState({ status: "error", message: payload.message });
+          }
+        }
+      );
     })();
 
     return () => {
+      disposed = true;
       unlisten?.();
       unlistenAutoWarmup?.();
       unlistenCloseBehavior?.();
+      unlistenAutoSwitchStatus?.();
+      unlistenRecoveryStarted?.();
+      unlistenRecoveryProgress?.();
+      unlistenRecoveryComplete?.();
+      unlistenRecoveryError?.();
     };
   }, [checkProcesses, formatWarmupError, setForceCloseConfirmOpen, showWarmupToast, switchAccount]);
 
@@ -798,6 +1068,9 @@ function App() {
     try {
       writeAutoResumeSessions(enabled);
       setAutoResumeSessions(enabled);
+      void invokeBackend("set_auto_resume_sessions", { enabled }).catch((err) => {
+        showWarmupToast(`Could not save auto-resume preference: ${formatWarmupError(err)}`, true);
+      });
     } catch (err) {
       showWarmupToast(`Could not save auto-resume preference: ${formatWarmupError(err)}`, true);
     }
@@ -1480,10 +1753,10 @@ function App() {
     visibleOtherAccounts.length === 0;
 
   return (
-    <div className="min-h-screen bg-gray-50 text-gray-900 dark:bg-gray-950 dark:text-gray-100">
+    <div className="min-h-screen bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
       <WindowResizeBorders isMaximized={isWindowMaximized} />
-      <header className="sticky top-0 z-40 border-b border-gray-200 bg-white dark:border-gray-800 dark:bg-gray-900">
-        <div className="flex h-9 items-center bg-white px-3 dark:bg-gray-900">
+      <header className="sticky top-0 z-40 border-b border-zinc-200 bg-white/95 backdrop-blur-xs dark:border-zinc-800 dark:bg-zinc-900/95">
+        <div className="flex h-9 items-center px-3">
           <div
             onMouseDown={handleTitlebarDrag}
             onDoubleClick={handleTitlebarDoubleClick}
@@ -1492,83 +1765,91 @@ function App() {
           {isTauriRuntime() && !isMacOs && (
             <div className="flex items-center gap-1">
               <button
+                type="button"
                 onClick={() => {
                   void getTauriWindow()?.minimize();
                 }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                aria-label="Minimize window"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                 title="Minimize"
               >
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                   <path d="M5 12h14" strokeWidth="2" strokeLinecap="round" />
                 </svg>
               </button>
               <button
+                type="button"
                 onClick={() => {
                   void getTauriWindow()?.toggleMaximize();
                 }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-gray-100 hover:text-gray-900 dark:text-gray-400 dark:hover:bg-gray-800 dark:hover:text-gray-100"
+                aria-label={isWindowMaximized ? "Restore window" : "Maximize window"}
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                 title={isWindowMaximized ? "Restore" : "Maximize"}
               >
                 {isWindowMaximized ? (
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                     <path d="M9 9h10v10H9z" strokeWidth="2" />
                     <path d="M5 15V5h10" strokeWidth="2" strokeLinecap="round" />
                   </svg>
                 ) : (
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                  <svg className="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                     <rect x="5" y="5" width="14" height="14" strokeWidth="2" />
                   </svg>
                 )}
               </button>
               <button
+                type="button"
                 onClick={() => {
                   void getTauriWindow()?.close();
                 }}
-                className="flex h-8 w-8 items-center justify-center rounded-md text-gray-500 transition-colors hover:bg-red-500 hover:text-white dark:text-gray-400 dark:hover:bg-red-500 dark:hover:text-white"
+                aria-label="Close window"
+                className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-500 transition-colors duration-150 hover:bg-red-500 hover:text-white dark:text-zinc-400 dark:hover:bg-red-500 dark:hover:text-white"
                 title="Close"
               >
-                <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                  <path d="M6 6l12 12M18 6L6 18" strokeWidth="2" strokeLinecap="round" />
-                </svg>
+                <CloseIcon className="h-3.5 w-3.5" />
               </button>
             </div>
           )}
         </div>
 
-        <div className="max-w-5xl mx-auto px-6 py-4">
+        <div className="mx-auto max-w-5xl px-6 pb-3.5 pt-1">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_max-content] md:items-center md:gap-4">
-            <div className="flex items-center gap-3 min-w-0 flex-1">
+            <div className="flex min-w-0 flex-1 items-center gap-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h1 className="text-xl font-bold text-gray-900 dark:text-gray-100 tracking-tight">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="text-lg font-semibold tracking-tight text-zinc-950 dark:text-zinc-50">
                     Codex Switcher
                   </h1>
                   {processInfo && (
-                    <div className="inline-flex items-center gap-1">
+                    <div className="inline-flex items-center gap-1.5">
                       <span
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs border ${hasRunningProcesses
-                            ? "bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
-                            : "bg-green-50 text-green-700 border-green-200 dark:bg-green-900/30 dark:text-green-300 dark:border-green-700"
-                          }`}
+                        className={`inline-flex h-6 items-center gap-1.5 rounded-md border px-2 text-xs font-medium tabular-nums ${
+                          hasRunningProcesses
+                            ? "border-amber-200 bg-amber-50 text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/50 dark:text-amber-300"
+                            : "border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-800/80 dark:bg-emerald-950/50 dark:text-emerald-300"
+                        }`}
                       >
                         <span
-                          className={`inline-block w-1.5 h-1.5 rounded-full ${hasRunningProcesses ? "bg-amber-500" : "bg-green-500"
-                            }`}
-                        ></span>
+                          className={`inline-block h-1.5 w-1.5 rounded-full ${
+                            hasRunningProcesses ? "bg-amber-500" : "bg-emerald-500"
+                          }`}
+                          aria-hidden="true"
+                        />
                         <span>
                           {hasRunningProcesses
-                            ? `${processInfo.count} Codex running`
-                            : "0 Codex running"}
+                            ? `${processInfo.count} running`
+                            : "Idle"}
                         </span>
                       </span>
                       {hasRunningProcesses && (
                         <button
+                          type="button"
                           onClick={() => {
                             setPendingSwitchAccountId(null);
                             setForceCloseConfirmOpen(true);
                           }}
                           disabled={isForceClosingCodex}
-                          className="inline-flex items-center rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-700 transition-colors hover:bg-red-100 disabled:opacity-50 dark:border-red-800 dark:bg-red-900/20 dark:text-red-300 dark:hover:bg-red-900/30"
+                          className="inline-flex h-6 items-center rounded-md border border-red-200 bg-red-50 px-2 text-xs font-medium text-red-700 transition-colors duration-150 hover:bg-red-100 disabled:opacity-50 dark:border-red-800/80 dark:bg-red-950/40 dark:text-red-300 dark:hover:bg-red-950/70"
                           title="Close running Codex processes"
                         >
                           Close
@@ -1578,10 +1859,11 @@ function App() {
                   )}
                   {isTauriRuntime() && processInfo && !hasRunningProcesses && (
                     <button
+                      type="button"
                       onClick={handleOpenCodexApp}
                       disabled={isOpeningCodex || isCompletingForceClose || switchingId !== null}
-                      className="inline-flex items-center rounded-md border border-green-200 bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700 transition-colors hover:bg-green-100 disabled:opacity-50 dark:border-green-800 dark:bg-green-900/20 dark:text-green-300 dark:hover:bg-green-900/30"
-                      title="Open Codex app"
+                      className="inline-flex h-6 items-center rounded-md border border-zinc-200 bg-white px-2 text-xs font-medium text-zinc-700 transition-colors duration-150 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      title="Open Codex desktop"
                     >
                       {isOpeningCodex ? "Opening..." : "Open Codex"}
                     </button>
@@ -1590,155 +1872,159 @@ function App() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 shrink-0 md:ml-4 md:w-max md:flex-nowrap md:justify-end">
+            <div className="flex shrink-0 flex-wrap items-center gap-2 md:ml-4 md:w-max md:flex-nowrap md:justify-end">
               <button
+                type="button"
                 onClick={toggleMaskAll}
-                className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
-                title={allMasked ? "Show all account names and emails" : "Hide all account names and emails"}
+                aria-label={allMasked ? "Show all account details" : "Hide all account details"}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-white text-zinc-600 transition-colors duration-150 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                title={allMasked ? "Show all account details" : "Hide all account details"}
               >
-                {allMasked ? (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M9.88 9.88l-3.29-3.29m7.532 7.532l3.29 3.29M3 3l3.59 3.59m0 0A9.953 9.953 0 0112 5c4.478 0 8.268 2.943 9.543 7a10.025 10.025 0 01-4.132 5.411m0 0L21 21"
-                    />
-                  </svg>
-                ) : (
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
-                  </svg>
-                )}
+                {allMasked ? <EyeOffIcon className="h-4 w-4" /> : <EyeIcon className="h-4 w-4" />}
               </button>
               <button
+                type="button"
                 onClick={handleRefresh}
                 disabled={isRefreshing}
-                className="flex h-10 w-10 items-center justify-center rounded-lg bg-gray-100 text-gray-700 transition-colors hover:bg-gray-200 disabled:opacity-50 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700 shrink-0"
-                title={isRefreshing ? "Refreshing all usage" : "Refresh all usage"}
+                aria-label={isRefreshing ? "Refreshing rate limits" : "Refresh all rate limits"}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-zinc-200 bg-white text-zinc-600 transition-colors duration-150 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                title={isRefreshing ? "Refreshing rate limits" : "Refresh all rate limits"}
               >
-                <span className={isRefreshing ? "animate-spin inline-block" : ""}>↻</span>
+                <RefreshIcon className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
               </button>
               <button
+                type="button"
                 onClick={() => void handleWarmupAll()}
                 disabled={isWarmingAll || accounts.length === 0}
-                className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors disabled:opacity-50 shrink-0 ${
+                aria-label={isWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors duration-150 disabled:opacity-50 ${
                   isWarmingAll
-                    ? "bg-amber-100 text-amber-500 dark:bg-amber-900/30 dark:text-amber-300"
-                    : "bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-900/20 dark:text-amber-300 dark:hover:bg-amber-900/40"
+                    ? "border-amber-200 bg-amber-100 text-amber-600 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                    : "border-amber-200/80 bg-amber-50 text-amber-700 hover:bg-amber-100 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300 dark:hover:bg-amber-950/60"
                 }`}
                 title={isWarmingAll ? "Warming up all accounts" : "Warm up all accounts"}
               >
-                <span className={isWarmingAll ? "animate-pulse" : ""}>⚡</span>
+                <BoltIcon className="h-4 w-4" />
               </button>
               {isAccountSearchEnabled && (
                 <button
+                  type="button"
                   onClick={() => {
                     if (isAccountSearchOpen) {
                       setAccountSearchQuery("");
                     }
                     setIsAccountSearchOpen((prev) => !prev);
                   }}
-                  className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                  aria-label={isAccountSearchOpen ? "Hide account search" : "Search accounts"}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors duration-150 ${
                     isAccountSearchOpen
-                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
-                      : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
+                      ? "border-zinc-900 bg-zinc-900 text-white hover:bg-zinc-800 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                      : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                   }`}
                   title={isAccountSearchOpen ? "Hide account search" : "Search accounts"}
                 >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-                  </svg>
+                  <SearchIcon className="h-4 w-4" />
                 </button>
               )}
 
               <div className="relative" ref={navMenuRef}>
                 <button
+                  type="button"
                   onClick={() => {
                     setIsTimedWarmupOpen(false);
                     setIsNavMenuOpen((prev) => !prev);
                   }}
-                  className={`flex h-10 w-10 items-center justify-center rounded-lg transition-colors shrink-0 ${
+                  aria-label="Open menu"
+                  aria-expanded={isNavMenuOpen}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors duration-150 ${
                     isNavMenuOpen
-                      ? "bg-gray-900 text-white hover:bg-gray-800 dark:bg-black dark:text-white dark:hover:bg-neutral-900"
-                      : "bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-gray-800 dark:text-gray-200 dark:hover:bg-gray-700"
+                      ? "border-zinc-900 bg-zinc-900 text-white hover:bg-zinc-800 dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                      : "border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
                   }`}
                   title="Menu"
                 >
-                  <svg className="h-4 w-4" viewBox="0 0 24 24" fill="currentColor">
-                    <circle cx="12" cy="5" r="1.6" />
-                    <circle cx="12" cy="12" r="1.6" />
-                    <circle cx="12" cy="19" r="1.6" />
-                  </svg>
+                  <MoreVerticalIcon className="h-4 w-4" />
                 </button>
                 {isNavMenuOpen && (
-                  <div className="absolute right-0 z-50 mt-2 w-64 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-neutral-800 dark:bg-black dark:text-white">
+                  <div className="absolute right-0 z-50 mt-2 w-60 rounded-xl border border-zinc-200 bg-white p-1.5 text-zinc-700 shadow-lg dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
                     <button
+                      type="button"
                       onClick={() => {
                         setIsNavMenuOpen(false);
                         setIsSettingsOpen(true);
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >
                       Settings
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsNavMenuOpen(false);
                         setAutoWarmupAllEnabled((prev) => !prev);
                       }}
                       disabled={accounts.length === 0}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                     >
-                      <span>Auto Warm Up</span>
+                      <span>Auto warm-up</span>
                       <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                        className={`rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums ${
                           autoWarmupAllEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
                         }`}
                       >
                         {headerAutoWarmupLabel}
                       </span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsNavMenuOpen(false);
                         setIsTimedWarmupOpen((prev) => !prev);
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >
-                      <span>Timer</span>
+                      <span>Schedule</span>
                       <span
-                        className={`rounded-md px-1.5 py-0.5 text-[11px] font-medium ${
+                        className={`rounded-md px-1.5 py-0.5 text-xs font-medium tabular-nums ${
                           timedWarmupEnabled
-                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300"
-                            : "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400"
+                            ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                            : "bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400"
                         }`}
                       >
                         {timedWarmupLabel}
                       </span>
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsNavMenuOpen(false);
                         setThemeMode((prev) => (prev === "dark" ? "light" : "dark"));
                       }}
-                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >
                       <span>Appearance</span>
-                      <span className="text-[11px] text-gray-400 dark:text-gray-500">
-                        {themeMode === "dark" ? "☾ Dark" : "☀ Light"}
+                      <span className="inline-flex items-center gap-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        {themeMode === "dark" ? (
+                          <>
+                            <MoonIcon className="h-3.5 w-3.5" />
+                            <span>Dark</span>
+                          </>
+                        ) : (
+                          <>
+                            <SunIcon className="h-3.5 w-3.5" />
+                            <span>Light</span>
+                          </>
+                        )}
                       </span>
                     </button>
                   </div>
                 )}
                 {isTimedWarmupOpen && (
-                  <div className="absolute right-0 z-20 mt-2 w-64 rounded-lg border border-gray-200 bg-white p-3 shadow-lg dark:border-gray-700 dark:bg-gray-900">
-                    <label className="flex items-center justify-between text-sm font-medium text-gray-800 dark:text-gray-100">
-                      <span>Timed warm-up</span>
+                  <div className="absolute right-0 z-20 mt-2 w-64 rounded-xl border border-zinc-200 bg-white p-3.5 shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+                    <label className="flex items-center justify-between text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                      <span>Scheduled warm-up</span>
                       <input
                         type="checkbox"
                         checked={timedWarmupEnabled}
@@ -1746,26 +2032,28 @@ function App() {
                         className="h-4 w-4 accent-emerald-600"
                       />
                     </label>
-                    <div className="mt-3 space-y-1">
+                    <div className="mt-3 space-y-1.5">
                       {timedWarmupTimes.length === 0 ? (
-                        <p className="text-xs italic text-gray-400 dark:text-gray-500">
-                          No times added yet.
+                        <p className="text-xs text-zinc-400 dark:text-zinc-500">
+                          No times scheduled.
                         </p>
                       ) : (
                         timedWarmupTimes.map((time) => (
                           <div
                             key={time}
-                            className="flex items-center justify-between rounded-md bg-gray-50 px-2 py-1 text-sm dark:bg-gray-800"
+                            className="flex items-center justify-between rounded-lg bg-zinc-50 px-2.5 py-1.5 text-sm dark:bg-zinc-800"
                           >
-                            <span className="font-mono text-gray-800 dark:text-gray-100">
+                            <span className="font-mono text-xs text-zinc-800 tabular-nums dark:text-zinc-100">
                               {time}
                             </span>
                             <button
+                              type="button"
                               onClick={() => handleRemoveTimedWarmupTime(time)}
-                              className="text-gray-400 transition-colors hover:text-red-500"
+                              aria-label={`Remove ${time}`}
+                              className="flex h-6 w-6 items-center justify-center rounded-md text-zinc-400 transition-colors duration-150 hover:bg-zinc-200 hover:text-red-600 dark:hover:bg-zinc-700 dark:hover:text-red-400"
                               title={`Remove ${time}`}
                             >
-                              ✕
+                              <CloseIcon className="h-3.5 w-3.5" />
                             </button>
                           </div>
                         ))
@@ -1775,17 +2063,19 @@ function App() {
                     <div className="mt-3 flex items-center gap-2">
                       <input
                         type="time"
+                        aria-label="Warm-up time"
                         value={timedWarmupDraft}
                         onChange={(e) => setTimedWarmupDraft(e.target.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") handleAddTimedWarmupTime();
                         }}
-                        className="h-8 flex-1 rounded-md border border-gray-300 bg-white px-2 text-sm text-gray-800 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
+                        className="h-8 flex-1 rounded-lg border border-zinc-200 bg-white px-2 text-sm text-zinc-800 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100"
                       />
                       <button
+                        type="button"
                         onClick={handleAddTimedWarmupTime}
                         disabled={!timedWarmupDraft}
-                        className="h-8 rounded-md bg-gray-900 px-3 text-xs font-semibold text-white transition-colors hover:bg-gray-800 disabled:opacity-50 dark:bg-black dark:hover:bg-neutral-900"
+                        className="h-8 rounded-lg bg-zinc-900 px-3 text-xs font-medium text-white transition-colors duration-150 hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                       >
                         Add
                       </button>
@@ -1795,61 +2085,70 @@ function App() {
               </div>
               <div className="relative" ref={actionsMenuRef}>
                 <button
+                  type="button"
                   onClick={() => setIsActionsMenuOpen((prev) => !prev)}
-                  className="h-10 px-4 py-2 text-sm font-medium rounded-lg bg-gray-900 text-white transition-colors hover:bg-gray-800 dark:bg-black dark:hover:bg-neutral-900 shrink-0 whitespace-nowrap"
+                  aria-expanded={isActionsMenuOpen}
+                  className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-zinc-900 px-3.5 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                 >
-                  Account ▾
+                  <span>Account</span>
+                  <ChevronDownIcon className="h-3.5 w-3.5" />
                 </button>
                 {isActionsMenuOpen && (
-                  <div className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-gray-200 bg-white p-2 text-gray-700 shadow-xl dark:border-neutral-800 dark:bg-black dark:text-white">
+                  <div className="absolute right-0 z-50 mt-2 w-56 rounded-xl border border-zinc-200 bg-white p-1.5 text-zinc-700 shadow-lg dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200">
                     <button
+                      type="button"
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         setIsAddModalOpen(true);
                       }}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm font-medium transition-colors duration-150 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                     >
-                      + Add Account
+                      Add account
                     </button>
+                    <div className="my-1 border-t border-zinc-100 dark:border-zinc-800" />
                     <button
+                      type="button"
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         void handleExportSlimText();
                       }}
                       disabled={isExportingSlim}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                     >
-                      {isExportingSlim ? "Exporting..." : "Export Slim Text"}
+                      {isExportingSlim ? "Exporting..." : "Export slim text"}
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         openImportSlimTextModal();
                       }}
                       disabled={isImportingSlim}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                     >
-                      {isImportingSlim ? "Importing..." : "Import Slim Text"}
+                      {isImportingSlim ? "Importing..." : "Import slim text"}
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         void handleExportFullFile();
                       }}
                       disabled={isExportingFull}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                     >
-                      {isExportingFull ? "Exporting..." : "Export Full Encrypted File"}
+                      {isExportingFull ? "Exporting..." : "Export encrypted backup"}
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         setIsActionsMenuOpen(false);
                         void handleImportFullFile();
                       }}
                       disabled={isImportingFull}
-                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors hover:bg-gray-100 disabled:opacity-50 dark:text-white dark:hover:bg-neutral-900"
+                      className="w-full rounded-lg px-3 py-2 text-left text-sm transition-colors duration-150 hover:bg-zinc-100 disabled:opacity-50 dark:hover:bg-zinc-800"
                     >
-                      {isImportingFull ? "Importing..." : "Import Full Encrypted File"}
+                      {isImportingFull ? "Importing..." : "Import encrypted backup"}
                     </button>
                   </div>
                 )}
@@ -1860,107 +2159,103 @@ function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-5xl mx-auto px-6 pt-4 pb-8">
+      <main className="mx-auto max-w-5xl px-6 pb-10 pt-5">
         {recoveryState && (
           <SessionRecoveryPanel state={recoveryState} onDismiss={() => setRecoveryState(null)} />
         )}
         {loading && accounts.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-20">
-            <div className="animate-spin h-10 w-10 border-2 border-gray-900 dark:border-gray-100 border-t-transparent rounded-full mb-4"></div>
-            <p className="text-gray-500 dark:text-gray-400">Loading accounts...</p>
+            <div className="mb-3 h-8 w-8 animate-spin rounded-full border-2 border-zinc-900 border-t-transparent dark:border-zinc-100" />
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading accounts...</p>
           </div>
         ) : error ? (
-          <div className="text-center py-20">
-            <div className="text-red-600 dark:text-red-300 mb-2">Failed to load accounts</div>
-            <p className="text-sm text-gray-500 dark:text-gray-400">{error}</p>
+          <div className="py-20 text-center">
+            <div className="mb-1 text-sm font-medium text-red-600 dark:text-red-400">
+              Could not load accounts
+            </div>
+            <p className="text-sm text-zinc-500 dark:text-zinc-400">{error}</p>
           </div>
         ) : accounts.length === 0 ? (
-          <div className="text-center py-20">
-            <div className="h-16 w-16 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center mx-auto mb-4">
-              <span className="text-3xl">👤</span>
-            </div>
-            <h2 className="text-xl font-semibold text-gray-900 dark:text-gray-100 mb-2">
+          <div className="py-20 text-center">
+            <h2 className="mb-2 text-lg font-semibold text-zinc-900 dark:text-zinc-100">
               No accounts yet
             </h2>
-            <p className="text-gray-500 dark:text-gray-400 mb-6">
-              Add your first Codex account to get started
+            <p className="mb-6 text-sm text-zinc-500 dark:text-zinc-400">
+              Sign in with ChatGPT or import an auth.json file.
             </p>
             <button
+              type="button"
               onClick={() => setIsAddModalOpen(true)}
-              className="px-6 py-3 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors"
+              className="h-10 rounded-lg bg-zinc-900 px-5 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
             >
-              Add Account
+              Add account
             </button>
           </div>
         ) : (
-          <div className="space-y-4">
+          <div className="space-y-6">
+            <TotalUsageStats
+              accounts={accounts}
+              statsByAccountId={statsByAccountId}
+              maskedAccounts={maskedAccounts}
+              loading={statsCacheLoading}
+              refreshing={statsRefreshing}
+              error={statsError}
+              statusNote={statsStatusNote}
+              onSyncMissing={handleSyncMissingStats}
+              onRefreshAll={handleRefreshAllStats}
+              onFetchAccount={handleFetchSingleAccountStats}
+            />
+
             {hasNoMatchingAccounts && (
-              <div className="rounded-2xl border border-dashed border-gray-300 px-6 py-12 text-center dark:border-gray-700">
-                <h2 className="text-base font-semibold text-gray-900 dark:text-gray-100">
+              <div className="rounded-xl border border-dashed border-zinc-300 px-6 py-10 text-center dark:border-zinc-700">
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                   No matching accounts
                 </h2>
-                <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-                  Try a different account name or email address.
+                <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                  Try another account name or email.
                 </p>
               </div>
             )}
 
             {isAccountSearchEnabled && isAccountSearchOpen && (
               <div className="relative w-full">
-                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-gray-400 dark:text-gray-500">
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    aria-hidden="true"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m20 20-3.5-3.5" strokeLinecap="round" />
-                  </svg>
+                <span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-zinc-400 dark:text-zinc-500">
+                  <SearchIcon className="h-4 w-4" />
                 </span>
                 <input
                   type="search"
                   value={accountSearchQuery}
                   onChange={(event) => setAccountSearchQuery(event.target.value)}
-                  placeholder="Search accounts by name or email"
+                  placeholder="Search by name or email"
                   aria-label="Search accounts"
                   autoFocus
-                  className="w-full rounded-xl border border-gray-300 bg-white py-2.5 pl-10 pr-10 text-sm text-gray-900 shadow-sm transition-colors placeholder:text-gray-400 focus:border-gray-400 focus:outline-none focus:ring-2 focus:ring-gray-200 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-100 dark:placeholder:text-gray-500 dark:focus:border-gray-600 dark:focus:ring-gray-800"
+                  className="h-10 w-full rounded-xl border border-zinc-200 bg-white pl-10 pr-10 text-sm text-zinc-900 transition-colors duration-150 placeholder:text-zinc-400 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-100 dark:placeholder:text-zinc-500 dark:focus:border-zinc-600"
                 />
                 {accountSearchQuery.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setAccountSearchQuery("")}
                     aria-label="Clear account search"
-                    className="absolute inset-y-0 right-2 flex items-center px-2 text-gray-400 transition-colors hover:text-gray-700 dark:text-gray-500 dark:hover:text-gray-200"
+                    className="absolute inset-y-0 right-2 flex items-center px-2 text-zinc-400 transition-colors duration-150 hover:text-zinc-700 dark:text-zinc-500 dark:hover:text-zinc-200"
                   >
-                    <svg
-                      className="h-4 w-4"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      aria-hidden="true"
-                    >
-                      <path d="m8 8 8 8M16 8l-8 8" strokeLinecap="round" />
-                    </svg>
+                    <CloseIcon className="h-4 w-4" />
                   </button>
                 )}
               </div>
             )}
 
-            {/* Active Account */}
+            {/* Active account */}
             {activeAccount &&
               matchesAccountSearch(activeAccount, normalizedAccountSearchQuery) && (
                 <section>
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-4">
-                    Active Account
+                  <h2 className="mb-3 text-sm font-medium text-zinc-600 dark:text-zinc-400">
+                    Active account
                   </h2>
                   <AccountCard
                     account={activeAccount}
-                    onSwitch={() => { }}
+                    cachedStats={statsByAccountId[activeAccount.id]}
+                    onStatsLoaded={handleAccountStatsLoaded}
+                    onSwitch={() => {}}
                     onWarmup={() =>
                       handleWarmupAccount(activeAccount.id, activeAccount.name)
                     }
@@ -1972,6 +2267,7 @@ function App() {
                     switching={switchingId === activeAccount.id}
                     switchDisabled={switchingId !== null || isForceClosingCodex}
                     codexRunning={hasRunningProcesses ?? false}
+                    canAutoRestartDesktop={processInfo?.can_auto_restart_desktop ?? false}
                     warmingUp={
                       isWarmingAll ||
                       warmingUpId === activeAccount.id ||
@@ -1993,19 +2289,22 @@ function App() {
                 </section>
               )}
 
-            {/* Other Accounts */}
+            {/* Other accounts */}
             {visibleOtherAccounts.length > 0 && (
               <section>
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <h2 className="text-sm font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                    Other Accounts ({
-                      normalizedAccountSearchQuery
-                        ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
-                        : otherAccounts.length
-                    })
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <h2 className="text-sm font-medium text-zinc-600 dark:text-zinc-400 tabular-nums">
+                    Other accounts (
+                    {normalizedAccountSearchQuery
+                      ? `${visibleOtherAccounts.length} of ${otherAccounts.length}`
+                      : otherAccounts.length}
+                    )
                   </h2>
                   <div className="flex items-center gap-2">
-                    <label htmlFor="other-accounts-sort" className="text-xs text-gray-500 dark:text-gray-400">
+                    <label
+                      htmlFor="other-accounts-sort"
+                      className="text-xs text-zinc-500 dark:text-zinc-400"
+                    >
                       Sort
                     </label>
                     <div className="relative">
@@ -2023,42 +2322,28 @@ function App() {
                               | "subscription_desc"
                           )
                         }
-                        className="appearance-none font-sans text-xs sm:text-sm font-medium pl-3 pr-9 py-2 rounded-xl border border-gray-300 dark:border-gray-700 bg-gradient-to-b from-white to-gray-50 dark:from-gray-900 dark:to-gray-800 text-gray-700 dark:text-gray-200 shadow-sm hover:border-gray-400 dark:hover:border-gray-600 hover:shadow focus:outline-none focus:ring-2 focus:ring-gray-300 dark:focus:ring-gray-600 focus:border-gray-400 dark:focus:border-gray-600 transition-all"
+                        className="h-8 appearance-none rounded-lg border border-zinc-200 bg-white pl-3 pr-8 text-xs font-medium text-zinc-700 transition-colors duration-150 hover:border-zinc-300 focus:border-zinc-400 focus:outline-none dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-700 dark:focus:border-zinc-600"
                       >
-                        <option value="deadline_asc">Reset: earliest to latest</option>
-                        <option value="deadline_desc">Reset: latest to earliest</option>
-                        <option value="remaining_desc">
-                          % remaining: highest to lowest
-                        </option>
-                        <option value="remaining_asc">
-                          % remaining: lowest to highest
-                        </option>
-                        <option value="subscription_asc">
-                          Expiry: earliest to latest
-                        </option>
-                        <option value="subscription_desc">
-                          Expiry: latest to earliest
-                        </option>
+                        <option value="deadline_asc">Reset: earliest first</option>
+                        <option value="deadline_desc">Reset: latest first</option>
+                        <option value="remaining_desc">Remaining: highest first</option>
+                        <option value="remaining_asc">Remaining: lowest first</option>
+                        <option value="subscription_asc">Expiry: earliest first</option>
+                        <option value="subscription_desc">Expiry: latest first</option>
                       </select>
-                      <span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-gray-500 dark:text-gray-400">
-                        <svg
-                          className="h-4 w-4"
-                          viewBox="0 0 20 20"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                        >
-                          <path d="M6 8l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
+                      <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-zinc-400 dark:text-zinc-500">
+                        <ChevronDownIcon className="h-3.5 w-3.5" />
                       </span>
                     </div>
                   </div>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   {visibleOtherAccounts.map((account) => (
                     <AccountCard
                       key={account.id}
                       account={account}
+                      cachedStats={statsByAccountId[account.id]}
+                      onStatsLoaded={handleAccountStatsLoaded}
                       onSwitch={() => handleSwitch(account.id)}
                       onWarmup={() => handleWarmupAccount(account.id, account.name)}
                       onDelete={() => handleDelete(account.id)}
@@ -2069,6 +2354,7 @@ function App() {
                       switching={switchingId === account.id}
                       switchDisabled={switchingId !== null || isForceClosingCodex}
                       codexRunning={hasRunningProcesses ?? false}
+                      canAutoRestartDesktop={processInfo?.can_auto_restart_desktop ?? false}
                       warmingUp={
                         isWarmingAll ||
                         warmingUpId === account.id ||
@@ -2097,18 +2383,19 @@ function App() {
 
       {/* Refresh Success Toast */}
       {refreshSuccess && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-3 bg-green-600 text-white rounded-lg shadow-lg text-sm flex items-center gap-2">
-          <span>✓</span> Usage refreshed successfully
+        <div className="fixed bottom-6 left-1/2 flex -translate-x-1/2 items-center gap-2 rounded-lg bg-zinc-900 px-4 py-2.5 text-sm font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900">
+          <CheckIcon className="h-4 w-4 text-emerald-400 dark:text-emerald-600" />
+          <span>Usage refreshed</span>
         </div>
       )}
 
       {/* Warm-up Toast */}
       {warmupToast && (
         <div
-          className={`fixed bottom-20 left-1/2 -translate-x-1/2 px-4 py-3 rounded-lg shadow-lg text-sm ${
+          className={`fixed bottom-20 left-1/2 -translate-x-1/2 rounded-lg px-4 py-2.5 text-sm font-medium shadow-lg ${
             warmupToast.isError
               ? "bg-red-600 text-white"
-              : "bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-900/30 dark:text-amber-200 dark:border-amber-700"
+              : "border border-zinc-200 bg-white text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
           }`}
         >
           {warmupToast.message}
@@ -2117,8 +2404,8 @@ function App() {
 
       {/* Delete Confirmation Toast */}
       {deleteConfirmId && (
-        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 px-4 py-3 bg-red-600 text-white rounded-lg shadow-lg text-sm">
-          Click delete again to confirm removal
+        <div className="fixed bottom-6 left-1/2 -translate-x-1/2 rounded-lg bg-red-600 px-4 py-2.5 text-sm font-medium text-white shadow-lg">
+          Click delete again to remove this account
         </div>
       )}
 
@@ -2130,6 +2417,9 @@ function App() {
           onClosePreferenceChange={saveCodexClosePreference}
           autoResumeSessions={autoResumeSessions}
           onAutoResumeSessionsChange={saveAutoResumeSessions}
+          onAutoRestartDesktopChanged={() => {
+            void checkProcesses();
+          }}
           onClose={() => setIsSettingsOpen(false)}
         />
       )}
@@ -2225,7 +2515,7 @@ function App() {
                         ? "Requires a supported Codex desktop app to reopen."
                         : !desktopReopen.reopen
                           ? "Enable desktop reopening to auto-resume conversations. You can change this in Settings."
-                          : "Continue quota-stopped chats and, on macOS, running chats interrupted by the restart. This preference is saved in Settings."}
+                          : "Continue quota-stopped chats and, on macOS and Linux, running chats interrupted by the restart. This preference is saved in Settings."}
                   </p>
                 </div>
               )}
@@ -2324,30 +2614,33 @@ function App() {
 
       {/* Import/Export Config Modal */}
       {isConfigModalOpen && (
-        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl w-full max-w-2xl mx-4 shadow-xl">
-            <div className="flex items-center justify-between p-5 border-b border-gray-100 dark:border-gray-800">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-gray-100">
-                {configModalMode === "slim_export" ? "Export Slim Text" : "Import Slim Text"}
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-zinc-200 bg-white shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex items-center justify-between border-b border-zinc-100 px-5 py-4 dark:border-zinc-800">
+              <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                {configModalMode === "slim_export" ? "Export slim text" : "Import slim text"}
               </h2>
               <button
+                type="button"
                 onClick={() => setIsConfigModalOpen(false)}
-                className="text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 transition-colors"
+                aria-label="Close modal"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-zinc-400 transition-colors duration-150 hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
               >
-                ✕
+                <CloseIcon className="h-4 w-4" />
               </button>
             </div>
-            <div className="p-5 space-y-4">
+            <div className="space-y-4 p-5">
               {configModalMode === "slim_import" ? (
-                <p className="text-sm text-amber-700 dark:text-amber-200 bg-amber-50 dark:bg-amber-900/30 border border-amber-200 dark:border-amber-700 rounded-lg px-3 py-2">
-                  Existing accounts are kept. Only missing accounts are imported.
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200">
+                  Existing accounts stay intact. Only missing accounts are added.
                 </p>
               ) : (
-                <p className="text-sm text-gray-500 dark:text-gray-400">
-                  This slim string contains account secrets. Keep it private.
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                  This string contains account secrets. Keep it private.
                 </p>
               )}
               <textarea
+                aria-label={configModalMode === "slim_export" ? "Exported slim config" : "Slim config to import"}
                 value={configPayload}
                 onChange={(e) => setConfigPayload(e.target.value)}
                 readOnly={configModalMode === "slim_export"}
@@ -2355,26 +2648,31 @@ function App() {
                   configModalMode === "slim_export"
                     ? isExportingSlim
                       ? "Generating..."
-                      : "Export string will appear here"
-                    : "Paste config string here"
+                      : "Export string appears here"
+                    : "Paste slim text"
                 }
-                className="w-full h-48 px-4 py-3 bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-lg text-sm text-gray-800 dark:text-gray-100 placeholder-gray-400 dark:placeholder-gray-500 focus:outline-none focus:border-gray-400 dark:focus:border-gray-500 focus:ring-1 focus:ring-gray-400 dark:focus:ring-gray-500 font-mono"
+                className="h-48 w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-3 font-mono text-sm text-zinc-800 placeholder-zinc-400 transition-colors duration-150 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-100 dark:placeholder-zinc-500 dark:focus:border-zinc-500"
               />
               {configModalError && (
-                <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-700 rounded-lg text-red-600 dark:text-red-300 text-sm">
+                <div
+                  role="alert"
+                  className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-600 dark:border-red-800 dark:bg-red-950/30 dark:text-red-300"
+                >
                   {configModalError}
                 </div>
               )}
             </div>
-            <div className="flex gap-3 p-5 border-t border-gray-100 dark:border-gray-800">
+            <div className="flex justify-end gap-2 border-t border-zinc-100 px-5 py-4 dark:border-zinc-800">
               <button
+                type="button"
                 onClick={() => setIsConfigModalOpen(false)}
-                className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-100 hover:bg-gray-200 dark:bg-gray-800 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-200 transition-colors"
+                className="h-9 rounded-lg bg-zinc-100 px-4 text-sm font-medium text-zinc-700 transition-colors duration-150 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700"
               >
                 Close
               </button>
               {configModalMode === "slim_export" ? (
                 <button
+                  type="button"
                   onClick={async () => {
                     if (!configPayload) return;
                     try {
@@ -2382,21 +2680,22 @@ function App() {
                       setConfigCopied(true);
                       setTimeout(() => setConfigCopied(false), 1500);
                     } catch {
-                      setConfigModalError("Clipboard unavailable. Please copy manually.");
+                      setConfigModalError("Clipboard unavailable. Copy manually.");
                     }
                   }}
                   disabled={!configPayload || isExportingSlim}
-                  className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+                  className="h-9 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                 >
-                  {configCopied ? "Copied" : "Copy String"}
+                  {configCopied ? "Copied" : "Copy string"}
                 </button>
               ) : (
                 <button
+                  type="button"
                   onClick={handleImportSlimText}
                   disabled={isImportingSlim}
-                  className="px-4 py-2.5 text-sm font-medium rounded-lg bg-gray-900 hover:bg-gray-800 dark:bg-gray-100 dark:hover:bg-gray-200 text-white dark:text-gray-900 transition-colors disabled:opacity-50"
+                  className="h-9 rounded-lg bg-zinc-900 px-4 text-sm font-medium text-white transition-colors duration-150 hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
                 >
-                  {isImportingSlim ? "Importing..." : "Import Missing Accounts"}
+                  {isImportingSlim ? "Importing..." : "Import missing accounts"}
                 </button>
               )}
             </div>
